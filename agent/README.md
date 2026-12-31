@@ -1,6 +1,6 @@
 # minobserve-agent
 
-Sends log files and Prometheus metrics to [minobserve-server](../server). All of it first goes to a
+Sends log files, the systemd journal, Prometheus metrics and those of the machine to [minobserve-server](../server). All of it first goes to a
 queue on the disk. If the server is away, it waits there. If the queue or the disk is full, the
 agent stops reading log files until there is space again, and then goes on where it stopped.
 
@@ -16,13 +16,15 @@ agent stops reading log files until there is space again, and then goes on where
 | `MINOBSERVE_DATA_DIR` | `./data/`, in the image `/data` | the queue, which has to survive restarts |
 | `MINOBSERVE_MAX_DISK_MB` | 256 | how much can wait for the server, at least 16 |
 | `MINOBSERVE_LOGS` | | log files, such as `/var/log/*.log,/srv/*/logs/*.log` |
+| `MINOBSERVE_JOURNAL` | | the root of the machine whose systemd [journal](#journal-and-syslog) is wanted, such as `/` |
 | `MINOBSERVE_STREAM` | `logs` | the log stream |
 | `MINOBSERVE_INTERVAL` | 5 | seconds between two looks at the log files |
 | `MINOBSERVE_SCRAPE` | | addresses with metrics, such as `http://localhost:9100/metrics` |
+| `MINOBSERVE_SYSTEM` | | the root of the machine whose [own metrics](#metrics-of-the-machine) are wanted, such as `/` |
 | `MINOBSERVE_SCRAPE_INTERVAL` | 60 | in seconds |
 | `MINOBSERVE_LABELS` | | what all records and metrics get, such as `node=a,site=b` |
 
-`MINOBSERVE_LOGS` or `MINOBSERVE_SCRAPE` has to be set.
+`MINOBSERVE_LOGS`, `MINOBSERVE_JOURNAL`, `MINOBSERVE_SCRAPE` or `MINOBSERVE_SYSTEM` has to be set.
 
 ## Client certificate
 
@@ -53,7 +55,52 @@ can make the agent send records again, but not skip any.
 A record leaves the queue once the server has said that it is saved. Each other reply, such as that
 of the login page of a network, only makes the agent try again.
 
+## Journal and syslog
+
+With `MINOBSERVE_JOURNAL=/`, the agent sends the systemd journal, from the oldest entry that is
+there. That includes the messages of the kernel, and what programs send to syslog. The records have
+the time of the entry and the fields `message`, `level` (such as `err` or `info`), `program`,
+`unit`, `pid`, `host`, and `container` if Docker logs to the journal. As with files, a message that
+is a JSON object gives its fields instead.
+
+- The agent runs the `journalctl` of the machine for this, version 236 or later, and has to be root
+  or in the group `systemd-journal`.
+- The queue has the position in the journal, in the same entry as the records before it. Entries
+  that journald deletes before the agent has read them are lost, so `SystemMaxUse` has to be large
+  enough for the longest time without space in the queue. A journal in `/run` does not survive a
+  reboot.
+- Of an entry of more than 16 MB, only a note arrives.
+
+Without systemd, syslog writes files: add `/var/log/messages` or `/var/log/syslog` to
+`MINOBSERVE_LOGS`. With both the journal and these files, most messages arrive twice. The agent does
+not take syslog messages from the network.
+
 ## Metrics
 
 Each target's metrics get the label `instance`. If they have that label already, theirs becomes
 `exported_instance`. The metric `up` is 0 if a target did not reply.
+
+## Metrics of the machine
+
+With `MINOBSERVE_SYSTEM=/`, the agent also reads the metrics of the machine, with the names of
+[node_exporter](https://github.com/prometheus/node_exporter):
+
+| | |
+|---|---|
+| CPU | `node_cpu_seconds_total`, `node_load1`, `node_load5`, `node_load15` |
+| Memory | `node_memory_*_bytes` for `MemTotal`, `MemFree`, `MemAvailable`, `Buffers`, `Cached`, `SReclaimable`, `SwapTotal`, `SwapFree` |
+| File systems | `node_filesystem_*`: `size_bytes`, `free_bytes`, `avail_bytes`, `files`, `files_free`, `readonly` |
+| Disks | `node_disk_*_total`: `reads_completed`, `read_bytes`, `writes_completed`, `written_bytes`, `io_time_seconds` |
+| Network | `node_network_receive_*_total` and `node_network_transmit_*_total`: `bytes`, `packets`, `errs`, `drop` |
+| Start | `node_boot_time_seconds` |
+
+The label `instance` is the name of the machine, unless `MINOBSERVE_LABELS` has one. File systems in
+memory, on the network, of FUSE or that are always read-only are left out, and so are the network
+interfaces of containers (`veth*`, `cali*`, `lxc*`). A file system that is mounted several times is
+there once.
+
+## In a container
+
+The journal and the metrics of the machine need its files. In Docker, give the agent
+`-v /:/host:ro,rslave -e MINOBSERVE_JOURNAL=/host -e MINOBSERVE_SYSTEM=/host`. It needs neither the
+network of the host nor more rights. [k8s.yaml](../deploy/k8s.yaml) has the same as comments.

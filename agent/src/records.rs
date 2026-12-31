@@ -51,7 +51,13 @@ fn split_container(line: &[u8]) -> Option<Container<'_>> {
     })
 }
 
-fn write(out: &mut Vec<u8>, labels: &Labels, time: Value, stream: Option<&str>, message: &[u8]) {
+pub fn write(
+    out: &mut Vec<u8>,
+    labels: &Labels,
+    time: Value,
+    stream: Option<&str>,
+    message: &[u8],
+) {
     let message = String::from_utf8_lossy(message);
     let mut record = match message.trim_start().starts_with('{') {
         true => serde_json::from_str(&message).unwrap_or_default(),

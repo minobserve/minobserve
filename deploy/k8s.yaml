@@ -68,9 +68,14 @@ spec:
             - { name: MINOBSERVE_LABELS, value: "node=$(NODE)" }
             - { name: MINOBSERVE_URL, value: "http://minobserve-server:5080" }
             - { name: MINOBSERVE_LOGS, value: "/var/log/pods/*/*/*.log" }
+            # the systemd journal and the metrics of the node, which need the mount and volume "host"
+            # - { name: MINOBSERVE_JOURNAL, value: /host }
+            # - { name: MINOBSERVE_SYSTEM, value: /host }
           volumeMounts:
             - { name: logs, mountPath: /var/log, readOnly: true }
             - { name: data, mountPath: /data }
+            # - { name: host, mountPath: /host, readOnly: true, mountPropagation: HostToContainer }
       volumes:
+        # - { name: host, hostPath: { path: / } }
         - { name: logs, hostPath: { path: /var/log } }
         - { name: data, hostPath: { path: /var/lib/minobserve-agent, type: DirectoryOrCreate } }

@@ -5,7 +5,7 @@ power loss. Two static programs do it:
 
 | | Does | Size | Memory |
 |---|---|---|---|
-| [minobserve-agent](agent) | reads log files and scrapes Prometheus metrics, buffers them on the disk, sends them | 3.5 MB | 2 to 9 MB |
+| [minobserve-agent](agent) | reads log files and the systemd journal, scrapes Prometheus metrics, has those of the machine, buffers all on the disk, sends it | 3.6 MB | 2 to 9 MB |
 | [minobserve-server](server) | stores them in Lance tables, has a [web UI](web), log search and PromQL | 23 MB | 17 to 26 MB for one agent, more for large searches |
 
 The images are these programs on Alpine. A server that keeps its records on S3 is 4 MB larger.
@@ -31,6 +31,9 @@ On another machine, the agent needs no network of its own, only the address of t
 logs of other containers, also give it `-v /var/lib/docker/containers:/var/lib/docker/containers:ro`
 and the files `/var/lib/docker/containers/*/*-json.log`. Their records have the text in `log`, and
 the ID of the container only as part of `file`.
+
+The agent can also send the [systemd journal](agent#journal-and-syslog) and the
+[metrics of the machine](agent#metrics-of-the-machine).
 
 One server can take the data of many clusters. Each gets a [login of its own](server#clusters), which
 can only write, and by which the server marks all its logs and metrics.
@@ -90,6 +93,7 @@ after it.
 - **Log lines deleted before the agent has read them.** While the agent is not running, or its queue
   or disk is full, it cannot read. Log rotation must keep files for longer than that. The agent
   does not read compressed files.
+- **Entries of the systemd journal that journald deletes** before the agent has read them.
 - **Lines written between the copy and the truncation** of a log rotation with `copytruncate`.
 - **Metrics while the agent is not running**, since a scrape only sees the present. While the disk
   or the queue is full, the agent keeps 4 MB of compressed metrics in its memory.

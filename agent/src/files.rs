@@ -282,6 +282,7 @@ impl Collector {
             let header = Header {
                 kind: Kind::Logs,
                 positions: positions.collect(),
+                cursor: None,
             };
             buffer.add(header, &zstd::encode_all(&*out, 1)?)?;
             for (id, part) in parts {
@@ -346,6 +347,7 @@ mod tests {
                     Header {
                         kind: Kind::Metrics,
                         positions: vec![],
+                        cursor: None,
                     },
                     b"",
                 )

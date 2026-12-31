@@ -5,8 +5,10 @@ mod buffer;
 mod config;
 mod files;
 mod http;
+mod journal;
 mod metrics;
 mod records;
+mod system;
 
 use std::{
     collections::VecDeque,
@@ -21,6 +23,7 @@ use config::Config;
 use files::Collector;
 use http::Client;
 use metrics::Requests;
+use system::System;
 
 const MIN_RETRY: Duration = Duration::from_secs(1);
 const MAX_RETRY: Duration = Duration::from_secs(30);
@@ -76,8 +79,18 @@ fn collect_metrics(config: &Config, buffer: &Buffer, client: &Client) {
     let mut waiting: VecDeque<Vec<u8>> = VecDeque::new();
     let mut reporter = Reporter::default();
     let mut next = Instant::now();
+    let system = config.system.clone().map(System::new);
     loop {
         let mut requests = Requests::default();
+        if let Some(system) = &system {
+            let (text, errors) = system.scrape();
+            errors.iter().for_each(|error| eprintln!("{error}"));
+            let mut labels = config.labels.clone();
+            // without it, the metrics of two machines could be the same series
+            let instance = labels.entry("instance".into());
+            instance.or_insert_with(|| system.name().unwrap_or_default());
+            requests.add(Some(&text), &labels, records::now() / 1000);
+        }
         for url in &config.scrape {
             let host = url
                 .split("://")
@@ -100,6 +113,7 @@ fn collect_metrics(config: &Config, buffer: &Buffer, client: &Client) {
             let header = Header {
                 kind: Kind::Metrics,
                 positions: vec![],
+                cursor: None,
             };
             if let Err(error) = buffer.add(header, body) {
                 reporter.report(&format!("Metrics have to wait in the memory: {error}"));
@@ -179,7 +193,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         if !config.logs.is_empty() {
             scope.spawn(|| collect_logs(&config, &buffer));
         }
-        if !config.scrape.is_empty() {
+        if let Some(root) = &config.journal {
+            scope.spawn(|| journal::collect(root, &config, &buffer));
+        }
+        if !config.scrape.is_empty() || config.system.is_some() {
             scope.spawn(|| collect_metrics(&config, &buffer, &client));
         }
     });

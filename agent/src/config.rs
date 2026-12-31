@@ -14,9 +14,13 @@ pub struct Config {
     /// How much may wait for the server. Beyond it, the agent stops reading until there is room.
     pub max_disk: u64,
     pub logs: Vec<String>,
+    /// The root of the machine, if its systemd journal is wanted.
+    pub journal: Option<PathBuf>,
     pub stream: String,
     pub interval: Duration,
     pub scrape: Vec<String>,
+    /// Where the files of the machine are, if its own metrics are wanted.
+    pub system: Option<PathBuf>,
     pub scrape_interval: Duration,
     /// What each record and metric gets in addition.
     pub labels: BTreeMap<String, String>,
@@ -76,9 +80,11 @@ impl Config {
                 .into(),
             max_disk: number::<u64>("MINOBSERVE_MAX_DISK_MB", 256)?.max(16) << 20,
             logs: list("MINOBSERVE_LOGS"),
+            journal: var("MINOBSERVE_JOURNAL").map(PathBuf::from),
             stream: var("MINOBSERVE_STREAM").unwrap_or("logs".into()),
             interval: Duration::from_secs(number("MINOBSERVE_INTERVAL", 5)?.max(1)),
             scrape: list("MINOBSERVE_SCRAPE"),
+            system: var("MINOBSERVE_SYSTEM").map(PathBuf::from),
             scrape_interval: Duration::from_secs(number("MINOBSERVE_SCRAPE_INTERVAL", 60)?.max(1)),
             labels: labels("MINOBSERVE_LABELS")?,
         };
@@ -88,8 +94,15 @@ impl Config {
         if config.client_cert.is_some() && !config.url.starts_with("https://") {
             return Err("MINOBSERVE_CERT_FILE needs a MINOBSERVE_URL with https".into());
         }
-        if config.logs.is_empty() && config.scrape.is_empty() {
-            return Err("MINOBSERVE_LOGS or MINOBSERVE_SCRAPE has to be set".into());
+        if let Some(root) = &config.system
+            && !root.join("proc/stat").exists()
+        {
+            return Err("MINOBSERVE_SYSTEM has to be the root of the machine, such as /".into());
+        }
+        let has_files = !config.logs.is_empty() || config.journal.is_some();
+        if !has_files && config.scrape.is_empty() && config.system.is_none() {
+            let names = "MINOBSERVE_LOGS, _JOURNAL, _SCRAPE or _SYSTEM";
+            return Err(format!("{names} has to be set"));
         }
         Ok(config)
     }

@@ -38,6 +38,35 @@ pub struct Header {
     /// Where the files have been read to, with the records of this payload.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub positions: Vec<Position>,
+    /// The same for the journal of systemd.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct State {
+    positions: Vec<Position>,
+    cursor: Option<String>,
+}
+
+/// Agents that could not read the journal saved only the positions.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Saved {
+    Positions(Vec<Position>),
+    State(State),
+}
+
+impl From<Saved> for State {
+    fn from(saved: Saved) -> Self {
+        match saved {
+            Saved::State(state) => state,
+            Saved::Positions(positions) => Self {
+                positions,
+                cursor: None,
+            },
+        }
+    }
 }
 
 impl Header {
@@ -50,7 +79,7 @@ impl Header {
 
 struct Inner {
     queue: Queue,
-    positions: Vec<Position>,
+    state: State,
 }
 
 pub struct Buffer {
@@ -59,14 +88,16 @@ pub struct Buffer {
     max_disk: u64,
 }
 
-fn update(positions: &mut Vec<Position>, new: Vec<Position>) {
-    for position in new {
+fn update(state: &mut State, header: Header) {
+    let positions = &mut state.positions;
+    for position in header.positions {
         let is_same = |p: &&mut Position| (p.dev, p.ino) == (position.dev, position.ino);
         match positions.iter_mut().find(is_same) {
             Some(known) => *known = position,
             None => positions.push(position),
         }
     }
+    state.cursor = header.cursor.or(state.cursor.take());
 }
 
 fn invalid<E>(_: E) -> io::Error {
@@ -76,16 +107,18 @@ fn invalid<E>(_: E) -> io::Error {
 impl Buffer {
     pub fn open(dir: PathBuf, max_disk: u64) -> io::Result<Self> {
         let (queue, found) = Queue::open(Location::from(dir))?;
-        let mut positions = match found.state.is_empty() {
-            true => vec![],
-            false => serde_json::from_slice(&found.state).map_err(invalid)?,
+        let mut state = match found.state.is_empty() {
+            true => State::default(),
+            false => serde_json::from_slice::<Saved>(&found.state)
+                .map_err(invalid)?
+                .into(),
         };
         for payload in &found.since {
             let (header, _) = Header::parse(payload).ok_or(()).map_err(invalid)?;
-            update(&mut positions, header.positions);
+            update(&mut state, header);
         }
         Ok(Self {
-            inner: Mutex::new(Inner { queue, positions }),
+            inner: Mutex::new(Inner { queue, state }),
             added: Condvar::new(),
             max_disk,
         })
@@ -98,7 +131,11 @@ impl Buffer {
     }
 
     pub fn positions(&self) -> Vec<Position> {
-        self.lock().positions.clone()
+        self.lock().state.positions.clone()
+    }
+
+    pub fn cursor(&self) -> Option<String> {
+        self.lock().state.cursor.clone()
     }
 
     /// Returns once the body is safe on the disk. After an error the caller still has to keep it.
@@ -110,16 +147,16 @@ impl Buffer {
         if inner.queue.len_on_disk() >= self.max_disk {
             return Err(io::Error::other("Too much waits for the server"));
         }
-        let state = serde_json::to_vec(&inner.positions)?;
+        let state = serde_json::to_vec(&inner.state)?;
         inner.queue.push(&payload, &state)?;
-        update(&mut inner.positions, header.positions);
+        update(&mut inner.state, header);
         self.added.notify_all();
         Ok(())
     }
 
     /// Forgets files that are gone.
     pub fn retain(&self, is_there: impl Fn(&Position) -> bool) {
-        self.lock().positions.retain(is_there);
+        self.lock().state.positions.retain(is_there);
     }
 
     /// Waits until there is something to send.
@@ -155,6 +192,7 @@ mod tests {
         Header {
             kind: Kind::Logs,
             positions: vec![position],
+            cursor: None,
         }
     }
 
@@ -174,6 +212,30 @@ mod tests {
         let positions = open().positions();
         let offsets: Vec<_> = positions.iter().map(|p| (p.ino, p.offset)).collect();
         assert_eq!(offsets, [(1, 9), (2, 7)]);
+    }
+
+    #[test]
+    fn a_cursor_survives_with_its_records() {
+        let old: Saved = serde_json::from_slice(b"[]").unwrap();
+        assert!(State::from(old).positions.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Buffer::open(dir.path().join("queue"), 1 << 20).unwrap();
+        let buffer = open();
+        let cursor = |cursor: &str| Header {
+            positions: vec![],
+            cursor: Some(cursor.into()),
+            ..header(0, 0)
+        };
+        buffer.add(cursor("a"), b"x").unwrap();
+        buffer.add(cursor("b"), b"y").unwrap();
+        buffer.add(header(1, 5), b"z").unwrap();
+        for _ in 0..3 {
+            let receipt = buffer.next().unwrap().deliver(|_| true).unwrap();
+            buffer.confirm(receipt);
+        }
+        let buffer = open();
+        assert_eq!(buffer.cursor().as_deref(), Some("b"));
+        assert_eq!(buffer.positions().len(), 1);
     }
 
     #[test]
