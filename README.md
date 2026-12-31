@@ -55,7 +55,6 @@ moments at which a machine can stop:
 | The queue of the agent ([queue.rs](core/src/queue.rs)) | Each accepted batch is found after a restart, or the server has confirmed it: `nothing_is_lost`. A queue that says it is empty has nothing left to send. A restart never finds the queue in a state that it refuses. |
 | Lines ([lines.rs](core/src/lines.rs)) | Splitting a file into lines skips no byte. |
 | The whole way ([system.rs](core/proofs/system.rs)) | A line is always at the server, in the queue, or still in its file, and there is always a way on after which all lines are in the tables. |
-
 | Taking over on S3 ([takeover.rs](core/proofs/takeover.rs)) | With the [log on S3](server#when-the-disk-does-not-last), each later server finds all confirmed records, even while old servers go on, and requests arrive late or repeatedly. |
 
 The first three are about the code that runs. The last two are about models of the design. They have the
