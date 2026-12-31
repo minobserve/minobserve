@@ -40,6 +40,7 @@ use std::{
     time::Duration,
 };
 
+use minobserve_core::help::answer;
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
@@ -59,6 +60,15 @@ const MI_OPTION_PURGE_DELAY: c_int = 15;
 const THREADS: usize = 2;
 
 fn main() -> Result<(), Box<dyn Error>> {
+    if let Some(text) = answer(
+        env::args().skip(1),
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_VERSION"),
+        include_str!("../README.md"),
+    )? {
+        println!("{text}");
+        return Ok(());
+    }
     // SAFETY: no other thread runs yet
     unsafe {
         // gives memory back at once

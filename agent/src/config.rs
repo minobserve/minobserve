@@ -64,11 +64,22 @@ fn pair(first: &str, second: &str) -> Result<Option<(String, String)>, String> {
     }
 }
 
+fn check_url(name: &str, url: &str) -> Result<(), String> {
+    let hosts = ["http://", "https://"].map(|scheme| url.strip_prefix(scheme));
+    match hosts.into_iter().flatten().any(|host| !host.is_empty()) {
+        true => Ok(()),
+        false => Err(format!(
+            "{name}={url} has to start with http:// or https://"
+        )),
+    }
+}
+
 impl Config {
     pub fn from_env() -> Result<Self, String> {
         let required = |name: &str| var(name).ok_or(format!("{name} has to be set"));
         let server = required("MINOBSERVE_URL")?;
         let org = var("MINOBSERVE_ORG").unwrap_or("default".into());
+        check_url("MINOBSERVE_URL", &server)?;
         let config = Self {
             url: format!("{}/api/{org}", server.trim_end_matches('/')),
             login: pair("MINOBSERVE_USER", "MINOBSERVE_PASSWORD")?,
@@ -88,6 +99,13 @@ impl Config {
             scrape_interval: Duration::from_secs(number("MINOBSERVE_SCRAPE_INTERVAL", 60)?.max(1)),
             labels: labels("MINOBSERVE_LABELS")?,
         };
+        for target in &config.scrape {
+            check_url("MINOBSERVE_SCRAPE", target)?;
+        }
+        for pattern in &config.logs {
+            glob::Pattern::new(pattern)
+                .map_err(|e| format!("MINOBSERVE_LOGS={pattern} is not valid: {e}"))?;
+        }
         if config.login.is_none() && config.client_cert.is_none() {
             return Err("MINOBSERVE_USER or MINOBSERVE_CERT_FILE has to be set".into());
         }

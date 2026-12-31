@@ -200,6 +200,20 @@ impl Collector {
         }
     }
 
+    /// Says once which patterns have no files, since they may be misspelt.
+    fn warn(&self) {
+        for pattern in &self.patterns {
+            let mut problem = None;
+            let mut paths = glob::glob(pattern).into_iter().flatten();
+            let has_file = paths.any(|path| path.map_err(|e| problem = Some(e)).is_ok());
+            match problem {
+                _ if has_file => {}
+                Some(error) => eprintln!("{pattern} cannot be read: {error}"),
+                None => eprintln!("There is no file {pattern} yet"),
+            }
+        }
+    }
+
     /// The files of the patterns, and what log rotation has made from them.
     fn paths(&self) -> Vec<PathBuf> {
         let patterns = self.patterns.iter().filter_map(|p| glob::glob(p).ok());
@@ -228,6 +242,9 @@ impl Collector {
 
     fn look(&mut self, buffer: &Buffer) {
         let paths = self.paths();
+        if self.known.is_some() {
+            self.warn();
+        }
         let mut known = self.known.take().unwrap_or_default();
         known.extend(self.logs.values().map(|log| log.position.clone()));
         for path in paths {
