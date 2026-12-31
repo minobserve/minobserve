@@ -33,7 +33,8 @@ and the files `/var/lib/docker/containers/*/*-json.log`. Their records have the 
 the ID of the container only as part of `file`.
 
 The agent can also send the [systemd journal](agent#journal-and-syslog) and the
-[metrics of the machine](agent#metrics-of-the-machine).
+[metrics of the machine](agent#metrics-of-the-machine), and run [as a service](agent#as-a-service)
+of systemd or OpenRC.
 
 One server can take the data of many clusters. Each gets a [login of its own](server#clusters), which
 can only write, and by which the server marks all its logs and metrics.

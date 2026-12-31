@@ -1,0 +1,22 @@
+[Unit]
+Description=minobserve agent
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/bin/minobserve-agent
+EnvironmentFile=/etc/minobserve-agent.env
+Environment=MINOBSERVE_DATA_DIR=/var/lib/minobserve-agent
+StateDirectory=minobserve-agent
+StateDirectoryMode=0700
+Restart=always
+RestartSec=5
+# Root, but it can only read files and write its queue.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -99,6 +99,27 @@ memory, on the network, of FUSE or that are always read-only are left out, and s
 interfaces of containers (`veth*`, `cali*`, `lxc*`). A file system that is mounted several times is
 there once.
 
+## As a service
+
+The agent is one static program, which `NO_IMAGES=1 ./build.sh` builds without Docker. On the
+machine, with the program and the files of [deploy/service](../deploy/service) in one directory:
+
+```sh
+install -m 755 minobserve-agent /usr/local/bin/
+install -m 600 minobserve-agent.env /etc/         # change it first
+# with systemd
+install -m 644 minobserve-agent.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now minobserve-agent
+# with OpenRC
+install -m 755 minobserve-agent.openrc /etc/init.d/minobserve-agent
+rc-update add minobserve-agent && rc-service minobserve-agent start
+```
+
+The queue is in `/var/lib/minobserve-agent`, which has to survive reboots. In the diskless mode of
+Alpine it needs a disk of its own. With systemd, the agent runs as root, but can only read files and
+write its queue. With OpenRC, it is plain root, and its own messages go to
+`/var/log/minobserve-agent.log`.
+
 ## In a container
 
 The journal and the metrics of the machine need its files. In Docker, give the agent
