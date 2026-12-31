@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""Runs the agent and the server through crashes, power loss, full disks and log rotation, and
+then checks that each log line and each scrape has arrived.
+
+Usage: tests/failures.py DIR [seconds] [seed]
+DIR has the programs minobserve-agent and minobserve-server. Needs root, for its own file systems.
+"""
+
+import base64
+import fcntl
+import http.server
+import json
+import os
+import random
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+from collections import Counter
+
+BIN = os.path.abspath(sys.argv[1])
+SECONDS = int(sys.argv[2]) if len(sys.argv) > 2 else 60
+SEED = int(sys.argv[3]) if len(sys.argv) > 3 else random.randrange(10**6)
+PORT, METRICS_PORT = 20000 + os.getpid() % 10000, 30000 + os.getpid() % 10000
+URL = f"http://127.0.0.1:{PORT}"
+LOGIN = "Basic " + base64.b64encode(b"u:p").decode()
+FILES = 3
+# No line may be deleted before the agent could read it, however long it was not running.
+KEEP = 50
+# EXT4_IOC_SHUTDOWN, and its flag to drop all that was not synced
+SHUTDOWN, NO_FLUSH = 0x8004587D, 2
+
+random.seed(SEED)
+urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
+work = tempfile.mkdtemp(prefix="minobserve-")
+start_time = time.time()
+
+
+def call(path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    headers = {"Authorization": LOGIN, "Content-Type": "application/json"}
+    request = urllib.request.Request(URL + "/api/default/" + path, data, headers)
+    return json.load(urllib.request.urlopen(request, timeout=60))
+
+
+def run(*command):
+    subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+
+
+class Program:
+    """A program with its data on a file system of its own."""
+
+    def __init__(self, name, megabytes, env):
+        self.name, self.process = name, None
+        self.dir, self.image = f"{work}/{name}", f"{work}/{name}.img"
+        self.env = {**env, "MINOBSERVE_DATA_DIR": self.dir + "/data"}
+        self.env |= {"MINOBSERVE_USER": "u", "MINOBSERVE_PASSWORD": "p"}
+        self.log = open(f"{work}/{name}.log", "ab")
+        self.stops, self.full_since = [], None
+        run("truncate", "-s", f"{megabytes}M", self.image)
+        run("mkfs.ext4", "-q", self.image)
+        os.mkdir(self.dir)
+        self.mount()
+
+    def mount(self):
+        run("mount", "-o", "loop", self.image, self.dir)
+
+    def start(self):
+        program = [f"{BIN}/minobserve-{self.name}"]
+        self.process = subprocess.Popen(program, env=self.env, stdout=self.log, stderr=self.log)
+
+    def kill(self):
+        self.process.kill()
+        self.process.wait()
+        now = time.time()
+        # what it had only in its memory: the last scrape, or all since its disk was full
+        self.stops.append((self.full_since or now - 1.5, now))
+
+    def cut_power(self):
+        fd = os.open(self.dir, os.O_RDONLY)
+        fcntl.ioctl(fd, SHUTDOWN, struct.pack("I", NO_FLUSH))
+        os.close(fd)
+        self.kill()
+        run("umount", self.dir)
+        self.mount()
+        # it stays shut down while a program with a copy of all mounts runs, such as a browser
+        while not self.is_usable():
+            run("umount", self.dir)
+            time.sleep(1)
+            self.mount()
+
+    def is_usable(self):
+        try:
+            os.listdir(self.dir)
+            os.utime(self.dir)
+            return True
+        except OSError:
+            return False
+
+    def fill_disk(self):
+        self.full_since = time.time() - 1.5
+        for size in (1 << 20, 4096, 1):
+            try:
+                with open(self.dir + "/filler", "ab", buffering=0) as filler:
+                    while filler.write(b"x" * size):
+                        pass
+            except OSError:
+                continue
+
+    def free_disk(self):
+        if os.path.exists(self.dir + "/filler"):
+            os.remove(self.dir + "/filler")
+        self.full_since = None
+
+
+class Metrics(http.server.BaseHTTPRequestHandler):
+    """Its counter grows with each scrape, so that a lost one shows."""
+
+    served = []
+
+    def do_GET(self):
+        self.served.append(time.time())
+        body = f"# TYPE scrapes counter\nscrapes {len(self.served)}\n".encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+written = [0] * FILES
+is_writing = True
+
+
+def write_logs():
+    """Writes numbered lines, and renames the files from time to time."""
+    chance = random.Random(SEED)
+    files = [open(f"{work}/logs/f{i}.log", "a") for i in range(FILES)]
+    while is_writing:
+        for i in range(FILES):
+            for _ in range(chance.randrange(40)):
+                files[i].write(f"file{i} n{written[i]} {chance.getrandbits(320):x}\n")
+                written[i] += 1
+            files[i].flush()
+            if chance.random() < 0.01:
+                path = f"{work}/logs/f{i}.log"
+                for n in range(KEEP - 1, 0, -1):
+                    if os.path.exists(f"{path}.{n}"):
+                        os.rename(f"{path}.{n}", f"{path}.{n + 1}")
+                os.rename(path, path + ".1")
+                files[i].close()
+                files[i] = open(path, "a")
+        time.sleep(0.02)
+
+
+def seen_lines():
+    seen = Counter()
+    end = int(time.time() * 1e6) + 1
+    start = int(start_time * 1e6)
+    # in stretches, since one search returns a limited number of records
+    while start < end:
+        body = {"stream": "logs", "start": start, "end": start + 2_000_000, "size": 100_000}
+        hits = call("_query", body)["hits"]
+        assert len(hits) < 100_000
+        for hit in hits:
+            file, n, _ = hit["message"].split()
+            seen[int(file[4:]), int(n[1:])] += 1
+        start += 2_000_000
+    return seen
+
+
+def seen_scrapes():
+    span = int(time.time() - start_time) + 10
+    end = int(time.time())
+    query = f"query=scrapes&start={end - span}&end={end}&step=0.25"
+    result = call("prometheus/api/v1/query_range?" + query)["data"]["result"]
+    return {int(float(value)) for series in result for _, value in series["values"]}
+
+
+def missing():
+    seen = seen_lines()
+    lost = [(i, n) for i in range(FILES) for n in range(written[i]) if not seen[i, n]]
+    return seen, lost
+
+
+os.mkdir(work + "/logs")
+server = Program("server", 400, {
+    "MINOBSERVE_PORT": str(PORT), "MINOBSERVE_ADDR": "127.0.0.1", "MINOBSERVE_MEMORY_MB": "1",
+    "MINOBSERVE_FLUSH_SECONDS": "5",
+})
+agent = Program("agent", 48, {
+    "MINOBSERVE_URL": URL, "MINOBSERVE_LOGS": work + "/logs/*.log", "MINOBSERVE_INTERVAL": "1",
+    "MINOBSERVE_SCRAPE": f"http://127.0.0.1:{METRICS_PORT}/metrics",
+    "MINOBSERVE_SCRAPE_INTERVAL": "1",
+})
+metrics = http.server.ThreadingHTTPServer(("127.0.0.1", METRICS_PORT), Metrics)
+threading.Thread(target=metrics.serve_forever, daemon=True).start()
+writer = threading.Thread(target=write_logs)
+status, events = 1, Counter()
+print(f"Seed {SEED}, logs in {work}")
+try:
+    server.start()
+    agent.start()
+    writer.start()
+    while time.time() < start_time + SECONDS:
+        time.sleep(random.uniform(0.2, 2))
+        program = random.choice([agent, server])
+        event = random.choice(["kill", "power", "full", "full and kill", "away"])
+        events[f"{program.name} {event}"] += 1
+        if event == "kill":
+            program.kill()
+        elif event == "power":
+            program.cut_power()
+        elif event == "away":
+            program.kill()
+            time.sleep(random.uniform(1, 4))
+        else:
+            program.fill_disk()
+            time.sleep(random.uniform(1, 4))
+            if "kill" in event:
+                program.kill()
+                # it may not be able to start on a full disk
+                program.start()
+                time.sleep(1)
+                program.kill()
+            program.free_disk()
+        if program.process.poll() is not None:
+            program.start()
+    is_writing = False
+    writer.join()
+    deadline = time.time() + 60
+    seen, lost = {}, None
+    while time.time() < deadline and lost != []:
+        time.sleep(2)
+        for program in (agent, server):
+            if program.process.poll() is not None:
+                program.start()
+        try:
+            seen, lost = missing()
+        except OSError as error:
+            print("The server does not reply:", error)
+    assert lost is not None, "the server does not reply"
+    print(", ".join(f"{count}x {event}" for event, count in sorted(events.items())))
+    twice = sum(seen.values()) - len(seen)
+    print(f"{sum(written)} lines written, {len(lost)} lost, {twice} more than once")
+    scrapes = seen_scrapes()
+    expected = {
+        n for n, at in enumerate(Metrics.served, 1)
+        if at < time.time() - 3 and not any(a < at < b + 0.1 for a, b in agent.stops)
+    }
+    lost_scrapes = sorted(expected - scrapes)
+    print(f"{len(Metrics.served)} scrapes served, {len(lost_scrapes)} lost", lost_scrapes[:9])
+    for program in (agent, server):
+        with open(f"/proc/{program.process.pid}/status") as file:
+            memory = [line.split()[1] for line in file if line.startswith("VmHWM")]
+        print(f"The {program.name} has used up to {int(memory[0]) >> 10} MB of memory")
+    status = 1 if lost or lost_scrapes else 0
+    print("FAILED" if status else "OK")
+finally:
+    is_writing = False
+    for program in (agent, server):
+        if program.process and program.process.poll() is None:
+            program.kill()
+        run("umount", program.dir)
+        os.remove(program.image)
+sys.exit(status)

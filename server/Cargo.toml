@@ -1,0 +1,51 @@
+[package]
+name = "minobserve-server"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+arrow-array = "59"
+arrow-schema = "59"
+arrow-select = "59"
+axum = { version = "0.8", default-features = false, features = ["http1", "form", "json", "query", "tokio"] }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+futures = "0.3"
+hmac = "0.12"
+lance-core = { version = "=15.0.0", default-features = false }
+lance-encoding = { version = "=15.0.0", default-features = false }
+lance-file = { version = "=15.0.0", default-features = false }
+lance-io = { version = "=15.0.0", default-features = false }
+lance-table = { version = "=15.0.0", default-features = false }
+libc = "0.2"
+minobserve-core = { path = "../core" }
+mimalloc = { version = "0.1", default-features = false }
+object_store = { version = "0.14", default-features = false }
+promql-parser = "0.11"
+prost = "0.14"
+regex = "1"
+roaring = "0.11"
+rust-embed = "8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+snap = "1"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tower-http = { version = "0.6", features = ["decompression-gzip", "decompression-zstd"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+zstd = "0.13"
+
+[features]
+# Keeps all records on S3. Adds about 4 MB to the program.
+s3 = ["object_store/aws"]
+
+[dev-dependencies]
+object_store = { version = "0.14", features = ["fs"] }
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+
+[lints]
+workspace = true

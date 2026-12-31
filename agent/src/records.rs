@@ -1,0 +1,209 @@
+//! Turns the lines of a log file into records for the server.
+
+use std::{borrow::Cow, collections::BTreeMap, path::Path, time::SystemTime};
+
+use minobserve_core::lines::{Line, split_lines};
+use serde_json::{Map, Value};
+
+pub type Labels = BTreeMap<String, String>;
+
+pub fn now() -> i64 {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    now.map_or(0, |now| now.as_micros() as i64)
+}
+
+/// Whether a container runtime wrote the file, and what its records have in common.
+pub fn file_labels(path: &Path, labels: &Labels) -> (bool, Labels) {
+    let mut labels = labels.clone();
+    let parts: Vec<_> = path.iter().map(|part| part.to_string_lossy()).collect();
+    // .../pods/{namespace}_{pod}_{uid}/{container}/{restarts}.log
+    if let [.., pods, pod, container, _] = parts.as_slice()
+        && pods == "pods"
+        && let [namespace, name, _] = pod.split('_').collect::<Vec<_>>()[..]
+    {
+        labels.insert("namespace".into(), namespace.into());
+        labels.insert("pod".into(), name.into());
+        labels.insert("container".into(), container.to_string());
+        return (true, labels);
+    }
+    labels.insert("file".into(), path.to_string_lossy().into());
+    (false, labels)
+}
+
+struct Container<'a> {
+    time: &'a str,
+    stream: &'a str,
+    is_partial: bool,
+    message: &'a [u8],
+}
+
+/// Splits a line like `2026-01-02T03:04:05.678Z stdout F message`.
+fn split_container(line: &[u8]) -> Option<Container<'_>> {
+    let mut parts = line.splitn(4, |byte| *byte == b' ');
+    let mut text = || std::str::from_utf8(parts.next()?).ok();
+    let (time, stream, tag) = (text()?, text()?, text()?);
+    let is_known = matches!(stream, "stdout" | "stderr") && time.contains('T');
+    is_known.then(|| Container {
+        time,
+        stream,
+        is_partial: tag.split(':').next() == Some("P"),
+        message: parts.next().unwrap_or_default(),
+    })
+}
+
+fn write(out: &mut Vec<u8>, labels: &Labels, time: Value, stream: Option<&str>, message: &[u8]) {
+    let message = String::from_utf8_lossy(message);
+    let mut record = match message.trim_start().starts_with('{') {
+        true => serde_json::from_str(&message).unwrap_or_default(),
+        false => Map::new(),
+    };
+    if record.is_empty() {
+        record.insert("message".into(), Value::String(message.into_owned()));
+    }
+    let labels = labels.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+    let labels = labels.chain(stream.map(|stream| ("stream", stream)));
+    let labels = labels.map(|(name, value)| (name, Value::from(value)));
+    for (name, value) in labels.chain([("_timestamp", time)]) {
+        if let Some(own) = record.insert(name.into(), value) {
+            record.insert(format!("{name}_"), own);
+        }
+    }
+    serde_json::to_writer(&mut *out, &record).expect("a map of JSON values can be written");
+    out.push(b'\n');
+}
+
+/// Pieces of a line that the runtime has split.
+#[derive(Default)]
+struct Pieces {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Appends the records of the complete lines to `out`, and returns how many bytes of the file they
+/// cover. With `is_final`, nothing is left for the next call.
+pub fn append(
+    out: &mut Vec<u8>,
+    bytes: &[u8],
+    is_final: bool,
+    is_container: bool,
+    labels: &Labels,
+) -> usize {
+    let (mut lines, mut end) = split_lines(bytes);
+    if is_final && end < bytes.len() {
+        lines.push(Line {
+            start: end,
+            end: bytes.len(),
+        });
+        end = bytes.len();
+    }
+    let read_at = now();
+    let mut pieces = Pieces::default();
+    // where the first line starts that is not complete, and what `out` had before it
+    let mut open: Option<(usize, usize)> = None;
+    for line in &lines {
+        let text = &bytes[line.start..line.end];
+        let text = text.strip_suffix(b"\r").unwrap_or(text);
+        let split = is_container.then(|| split_container(text)).flatten();
+        let Some(split) = split else {
+            if !text.is_empty() {
+                write(out, labels, read_at.into(), None, text);
+            }
+            continue;
+        };
+        let piece = match split.stream {
+            "stdout" => &mut pieces.stdout,
+            _ => &mut pieces.stderr,
+        };
+        if split.is_partial {
+            open.get_or_insert((line.start, out.len()));
+            piece.extend_from_slice(split.message);
+            continue;
+        }
+        let message = match piece.is_empty() {
+            true => Cow::Borrowed(split.message),
+            false => {
+                piece.extend_from_slice(split.message);
+                Cow::Owned(std::mem::take(piece))
+            }
+        };
+        if !message.is_empty() {
+            write(out, labels, split.time.into(), Some(split.stream), &message);
+        }
+        if pieces.stdout.is_empty() && pieces.stderr.is_empty() {
+            open = None;
+        }
+    }
+    if let Some((start, len)) = open {
+        if !is_final {
+            out.truncate(len);
+            return start;
+        }
+        for (stream, piece) in [("stdout", pieces.stdout), ("stderr", pieces.stderr)] {
+            if !piece.is_empty() {
+                write(out, labels, read_at.into(), Some(stream), &piece);
+            }
+        }
+    }
+    end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(bytes: &str, is_final: bool, is_container: bool) -> (Vec<Value>, usize) {
+        let mut out = vec![];
+        let labels = Labels::from([("node".into(), "a".into())]);
+        let end = append(&mut out, bytes.as_bytes(), is_final, is_container, &labels);
+        let records = serde_json::Deserializer::from_slice(&out).into_iter();
+        (records.map(Result::unwrap).collect(), end)
+    }
+
+    #[test]
+    fn leaves_the_line_that_is_not_complete() {
+        let (records, end) = read(
+            "one\r\n\n{\"node\": 1, \"msg\": \"two\"}\nthr",
+            false,
+            false,
+        );
+        assert_eq!(end, 32);
+        assert_eq!(records[0]["message"], "one");
+        assert_eq!(
+            (&records[1]["msg"], &records[1]["node"]),
+            (&"two".into(), &"a".into())
+        );
+        assert_eq!((records[1]["node_"].as_i64(), records.len()), (Some(1), 2));
+        assert_eq!(read("one\ntwo", true, false).0.len(), 2);
+    }
+
+    #[test]
+    fn joins_the_pieces_of_a_container_line() {
+        let text = "2026-01-02T03:04:05Z stdout F one\n\
+                    2026-01-02T03:04:06Z stdout P tw\n\
+                    2026-01-02T03:04:07Z stderr F other\n";
+        let (records, end) = read(text, false, true);
+        assert_eq!((records.len(), end), (1, 34));
+        assert_eq!(records[0]["_timestamp"], "2026-01-02T03:04:05Z");
+        let (records, end) = read(
+            &format!("{text}2026-01-02T03:04:08Z stdout F o\n"),
+            false,
+            true,
+        );
+        assert_eq!((records.len(), end), (3, text.len() + 32));
+        assert_eq!(
+            (&records[2]["message"], &records[2]["stream"]),
+            (&"two".into(), &"stdout".into())
+        );
+        assert_eq!(read(text, true, true).0.len(), 3);
+    }
+
+    #[test]
+    fn knows_the_files_of_kubernetes() {
+        let path = Path::new("/var/log/pods/ns_web-1_123-4/app/0.log");
+        let (is_container, labels) = file_labels(path, &Labels::new());
+        assert!(is_container);
+        let values: Vec<_> = labels.values().collect();
+        assert_eq!(values, ["app", "ns", "web-1"]);
+        assert!(!file_labels(Path::new("/var/log/a.log"), &Labels::new()).0);
+    }
+}

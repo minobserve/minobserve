@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["agent", "core", "server"]
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# The dependencies of the server are too slow for its tests without this.
+[profile.dev.package."*"]
+opt-level = 1
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_keep_ghost)"] }
+
+[workspace.lints.clippy]
+cognitive_complexity = "warn"
+excessive_nesting = "warn"
+items_after_statements = "warn"
+too_many_lines = "warn"

@@ -1,0 +1,24 @@
+[package]
+name = "minobserve-agent"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+crc32fast = "1"
+glob = "0.3"
+libc = "0.2"
+minobserve-core = { path = "../core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+snap = "1"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+zstd = { version = "0.13", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

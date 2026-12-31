@@ -1,1 +1,93 @@
 # minobserve
+
+Logs and metrics from small edge devices to one server, without gaps after full disks, crashes and
+power loss. Two static programs do it:
+
+| | Does | Size | Memory |
+|---|---|---|---|
+| [minobserve-agent](agent) | reads log files and scrapes Prometheus metrics, buffers them on the disk, sends them | 3.5 MB | 2 to 9 MB |
+| [minobserve-server](server) | stores them in Lance tables, has a [web UI](web), log search and PromQL | 23 MB | 17 to 26 MB for one agent, more for large searches |
+
+The images are these programs on Alpine. A server that keeps its records on S3 is 4 MB larger.
+
+Records can arrive twice, for example if a reply gets lost. They can arrive late, since each step
+waits for the disk.
+
+## Run
+
+```sh
+./build.sh       # both images; FEATURES=s3 and ARCH=arm64 are possible
+docker run -d -p 5080:5080 -v server:/data \
+    -e MINOBSERVE_USER=admin -e MINOBSERVE_PASSWORD=... minobserve-server
+docker run -d -v agent:/data -v /var/log:/var/log:ro -e MINOBSERVE_URL=http://server:5080 \
+    -e MINOBSERVE_USER=admin -e MINOBSERVE_PASSWORD=... \
+    -e MINOBSERVE_LOGS='/var/log/*.log' minobserve-agent
+```
+
+For Kubernetes and k3s, [deploy/k8s.yaml](deploy/k8s.yaml) runs the server, and an agent on each
+node for the logs of all pods. The settings are in the README of the [agent](agent) and the
+[server](server).
+
+## Where it comes from
+
+- The server is the small server of a fork of [OpenObserve](https://github.com/openobserve/openobserve).
+  It takes writes at the same addresses, but has none of OpenObserve's own storage code. Its new
+  log comes from `core/`.
+- The UI is the Leptos UI of the same fork.
+- The agent is new code. [Vector](https://github.com/vectordotdev/vector) still has over 100,000
+  lines after removing all but the parts needed here, which is too much to prove. The agent follows
+  the rules that patches made Vector follow: nothing counts as read before it is synced, only
+  synced records are sent, each is sent until the server has it, and none is dropped.
+
+## What is proven
+
+`./verify.sh` proves this with [Verus](https://github.com/verus-lang/verus), for all inputs and all
+moments at which a machine can stop:
+
+| | Theorem |
+|---|---|
+| The log that both programs write ([frame.rs](core/src/frame.rs), [journal.rs](core/src/journal.rs)) | After any crash, failed write or failed sync, a restart finds all records that were committed, in order. Damage at the end of a file hides none of them, and nothing is appended after it. |
+| The queue of the agent ([queue.rs](core/src/queue.rs)) | Each accepted batch is found after a restart, or the server has confirmed it: `nothing_is_lost`. A queue that says it is empty has nothing left to send. A restart never finds the queue in a state that it refuses. |
+| Lines ([lines.rs](core/src/lines.rs)) | Splitting a file into lines skips no byte. |
+| The whole way ([system.rs](core/proofs/system.rs)) | A line is always at the server, in the queue, or still in its file, and there is always a way on after which all lines are in the tables. |
+
+The first three are about the code that runs. The last is about a model of the design, which has the
+network, lost and repeated messages, and both logs.
+
+Types carry two results into the code that is not proven. The queue gives up a batch only for a
+`Receipt`, which needs a reply of the server. The server can only send a success with a `Durable`,
+which only a synced write to the log creates.
+
+### What is assumed
+
+- [disk.rs](core/src/disk.rs), the only code of `core/` that is not proven, says what the operating
+  system does. Mainly: what `fsync` has confirmed survives. A disk or hypervisor that confirms too
+  early breaks this.
+- CRC-32 finds each record that was only partly written.
+- The code around `core/` is tested, not proven: reading and following files, HTTP, and the way
+  from the server's log to the Lance tables.
+- Verus, the Rust compiler and the libraries are correct.
+
+### What can still be lost
+
+- **Log lines deleted before the agent has read them.** While the agent is not running, or its queue
+  or disk is full, it cannot read. Log rotation must keep files for longer than that. The agent
+  does not read compressed files.
+- **Lines written between the copy and the truncation** of a log rotation with `copytruncate`.
+- **Metrics while the agent is not running**, since a scrape only sees the present. While the disk
+  or the queue is full, the agent keeps 4 MB of compressed metrics in its memory.
+- **Old records at the disk limit of the server**, by design, unless it has S3.
+
+## Test
+
+```sh
+cargo test                                        # after web/build.sh
+./verify.sh                                       # needs Verus
+sudo tests/failures.py target/x86_64-unknown-linux-musl/release # crashes, power loss, full disks
+tests/k3s.sh                                      # the same in Kubernetes, with its log rotation
+SERVER_BIN=... MINIO_BIN=... tests/s3/run.sh      # S3 with OpenBao, and outages of both
+```
+
+## License
+
+[AGPL-3.0](LICENSE), as OpenObserve.

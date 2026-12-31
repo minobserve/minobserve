@@ -1,0 +1,19 @@
+[package]
+name = "minobserve-core"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+description = "The durable log of the agent and the server, with proofs"
+
+[dependencies]
+crc32fast = "1"
+vstd = "=0.0.0-2026-12-20-0236"
+
+[dev-dependencies]
+tempfile = "3"
+
+[package.metadata.verus]
+verify = true
+
+[lints]
+workspace = true
