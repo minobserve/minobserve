@@ -110,7 +110,8 @@ goes on where the last one stopped.
   the agents, wait for `MINOBSERVE_FLUSH_SECONDS` and the message about the upload, and start a server with
   an empty data directory. There is no way back to a log on the disk at the same address.
 
-For R2, set `AWS_ENDPOINT_URL=https://ACCOUNT.r2.cloudflarestorage.com`, `AWS_REGION=auto`, and the
+[deploy/cloudflare](../deploy/cloudflare) has all that is needed to run the server there. For R2 with
+another host, set `AWS_ENDPOINT_URL=https://ACCOUNT.r2.cloudflarestorage.com`, `AWS_REGION=auto`, and the
 keys of an R2 token that can read and write the bucket. So far this is tested with MinIO only.
 
 ## API

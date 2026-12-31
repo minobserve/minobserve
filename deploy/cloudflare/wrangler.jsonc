@@ -1,0 +1,29 @@
+{
+	"$schema": "./node_modules/wrangler/config-schema.json",
+	"name": "minobserve",
+	"main": "src/index.js",
+	"compatibility_date": "2026-12-01",
+	"observability": { "enabled": true },
+	"containers": [
+		{
+			"class_name": "Server",
+			"scheduling_policy": "durable_object",
+			"images": {
+				"server": {
+					"dockerfile": "../../server/Dockerfile",
+					// what "FEATURES=s3 NO_IMAGES=1 ./build.sh" has built
+					"build_context": "../../target/x86_64-unknown-linux-musl/release"
+				}
+			}
+		}
+	],
+	"durable_objects": { "bindings": [{ "name": "SERVER", "class_name": "Server" }] },
+	"exports": { "Server": { "type": "durable-object", "storage": "sqlite" } },
+	// The server gets all variables and secrets that start with MINOBSERVE_ or AWS_.
+	"vars": {
+		"INSTANCE": "lite",
+		"AWS_ENDPOINT_URL": "https://ACCOUNT_ID.r2.cloudflarestorage.com",
+		"AWS_REGION": "auto",
+		"MINOBSERVE_S3_URI": "s3://minobserve/server"
+	}
+}

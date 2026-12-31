@@ -27,6 +27,8 @@ docker run -d -v agent:/data -v /var/log:/var/log:ro -e MINOBSERVE_URL=http://se
 One server can take the data of many clusters. Each gets a [login of its own](server#clusters), which
 can only write, and by which the server marks all its logs and metrics.
 
+[deploy/cloudflare](deploy/cloudflare) runs the server on Cloudflare, with everything in R2.
+
 For Kubernetes and k3s, [deploy/k8s.yaml](deploy/k8s.yaml) runs the server, and an agent on each
 node for the logs of all pods. The settings are in the README of the [agent](agent) and the
 [server](server).
@@ -95,6 +97,7 @@ sudo tests/failures.py target/x86_64-unknown-linux-musl/release # crashes, power
 tests/k3s.sh                                      # the same in Kubernetes, with its log rotation
 SERVER_BIN=... MINIO_BIN=... tests/s3/run.sh      # S3 with OpenBao, and outages of both
 SERVER_BIN=... MINIO_BIN=... python3 tests/s3/takeover.py # the log on S3, servers that come and go
+BIN=... MINIO_BIN=... python3 tests/cloudflare.py # the container for Cloudflare, with wrangler
 ```
 
 ## License
