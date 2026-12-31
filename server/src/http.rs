@@ -19,11 +19,12 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io,
     sync::Arc,
+    time::Duration,
 };
 
 use axum::{
     Extension, Form, Json, Router,
-    body::{Body, Bytes},
+    body::Body,
     extract::{DefaultBodyLimit, Path, Query, RawQuery, Request, State},
     http::{HeaderMap, StatusCode, Uri, header},
     middleware::{self, Next},
@@ -31,11 +32,13 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine as _, prelude::BASE64_STANDARD};
+use futures::StreamExt;
 use hmac::{Hmac, Mac};
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::Sha256;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower_http::decompression::RequestDecompressionLayer;
 
 use crate::{
@@ -44,7 +47,7 @@ use crate::{
     engine::{Data, Engine, Kept, clean_name, now},
     metrics::{self, Labels, Metrics, Summary},
     promql::{self, Output, Series},
-    record::{self, TIME},
+    record::{self, MAX_CHUNK, Refused, TIME},
     search::Search,
 };
 
@@ -52,6 +55,11 @@ const SECOND: i64 = 1_000_000;
 const COOKIE: &str = "edge_session";
 const SESSION_SECONDS: i64 = 7 * 86_400;
 const MAX_BODY: usize = 32 << 20;
+/// Enough for the largest request, as its body and then as records.
+const WRITE_MEMORY: usize = MAX_BODY + MAX_CHUNK + (2 << 10);
+const PARSERS: usize = 2;
+/// How long a client can send nothing in the middle of a request.
+const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ROWS: usize = 100_000;
 
 #[derive(RustEmbed)]
@@ -64,6 +72,10 @@ struct App {
     engine: Arc<Engine>,
     config: Arc<Config>,
     clusters: Option<Arc<Clusters>>,
+    /// The KB that requests to write can still have in the memory.
+    memory: Arc<Semaphore>,
+    /// How many of them can be parsed at once.
+    parsers: Arc<Semaphore>,
 }
 
 /// Who sends a request.
@@ -83,6 +95,7 @@ impl Login {
     }
 }
 
+#[derive(Debug)]
 struct Failure(StatusCode, String);
 
 impl IntoResponse for Failure {
@@ -105,13 +118,22 @@ fn bad_request(message: impl Into<String>) -> Failure {
 type Reply = Result<Json<Value>, Failure>;
 
 pub fn router(engine: Arc<Engine>, config: Config) -> io::Result<Router> {
+    Ok(routes(app(engine, config)?))
+}
+
+fn app(engine: Arc<Engine>, config: Config) -> io::Result<App> {
     let clusters = config.clusters_file.clone();
     let clusters = clusters.map(|path| Clusters::open(path, &config.user));
-    let app = App {
+    Ok(App {
         engine,
         clusters: clusters.transpose()?.map(Arc::new),
         config: Arc::new(config),
-    };
+        memory: Arc::new(Semaphore::new(WRITE_MEMORY >> 10)),
+        parsers: Arc::new(Semaphore::new(PARSERS)),
+    })
+}
+
+fn routes(app: App) -> Router {
     let prometheus = Router::new()
         .route("/query", get(query).post(query_form))
         .route("/query_range", get(query_range).post(query_range_form))
@@ -134,7 +156,7 @@ pub fn router(engine: Arc<Engine>, config: Config) -> io::Result<Router> {
         .route("/{org}/prometheus/api/v1/write", post(write_metrics))
         .layer(middleware::from_fn_with_state(app.clone(), main_or_cluster));
     let api = read.merge(write).layer(DefaultBodyLimit::max(MAX_BODY));
-    let router = Router::new()
+    Router::new()
         .nest("/api", api)
         .route("/auth/login", post(log_in))
         .route("/config/logout", get(log_out))
@@ -145,8 +167,7 @@ pub fn router(engine: Arc<Engine>, config: Config) -> io::Result<Router> {
         .route("/", get(|| async { Redirect::temporary("web/") }))
         .route("/web", get(|| async { Redirect::temporary("web/") }))
         .fallback(get(asset))
-        .with_state(app);
-    Ok(router)
+        .with_state(app)
 }
 
 impl App {
@@ -318,14 +339,92 @@ async fn organizations(State(app): State<App>) -> Json<Value> {
     Json(json!({ "data": orgs }))
 }
 
+fn is_busy() -> Failure {
+    let message = "Too many records at once. Send them again later".to_string();
+    Failure(StatusCode::SERVICE_UNAVAILABLE, message)
+}
+
+impl From<Refused> for Failure {
+    fn from(refused: Refused) -> Self {
+        match refused {
+            Refused::Invalid(message) => bad_request(message),
+            Refused::TooLarge => {
+                let message = "The request is too large. Send fewer records at once".to_string();
+                Self(StatusCode::PAYLOAD_TOO_LARGE, message)
+            }
+        }
+    }
+}
+
+impl App {
+    fn reserve(&self, bytes: usize) -> Result<OwnedSemaphorePermit, Failure> {
+        let size = (bytes >> 10) as u32 + 1;
+        let permit = self.memory.clone().try_acquire_many_owned(size);
+        permit.map_err(|_| is_busy())
+    }
+
+    /// Reads a body, with its place in the memory that all requests share.
+    async fn read(&self, body: Body) -> Result<(Vec<u8>, OwnedSemaphorePermit), Failure> {
+        let (mut bytes, mut permit) = (vec![], self.reserve(0)?);
+        let mut stream = body.into_data_stream();
+        loop {
+            let part = tokio::time::timeout(BODY_TIMEOUT, stream.next()).await;
+            let part = part.map_err(|_| {
+                Failure(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "The body is not complete".into(),
+                )
+            })?;
+            let Some(part) = part else {
+                return Ok((bytes, permit));
+            };
+            let part = part.map_err(|e| bad_request(format!("The body cannot be read: {e}")))?;
+            if bytes.len() + part.len() > MAX_BODY {
+                return Err(Refused::TooLarge.into());
+            }
+            bytes.extend_from_slice(&part);
+            let missing = (bytes.len() >> 10) + 1 - permit.num_permits();
+            if missing > 0 {
+                permit.merge(self.reserve((missing - 1) << 10)?);
+            }
+        }
+    }
+
+    /// Reads and parses a body, on a thread that no other request needs. The permit is for the
+    /// memory of the result.
+    async fn parse<T: Send + 'static>(
+        &self,
+        body: Body,
+        parse: impl FnOnce(Vec<u8>) -> Result<(T, usize), Refused> + Send + 'static,
+    ) -> Result<(T, OwnedSemaphorePermit), Failure> {
+        let (body, permit) = self.read(body).await?;
+        let parser = self.parsers.clone().acquire_owned().await;
+        let parser = parser.expect("it is never closed");
+        // it goes on without the client, so it has to hold the permits
+        let parsing = tokio::task::spawn_blocking(move || {
+            let _held = (permit, parser);
+            parse(body)
+        });
+        let parsed = parsing
+            .await
+            .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let (value, bytes) = parsed?;
+        Ok((value, self.reserve(bytes)?))
+    }
+}
+
 async fn write_logs(
     State(app): State<App>,
     Extension(login): Extension<Login>,
     Path((org, stream)): Path<(String, String)>,
-    body: Bytes,
+    body: Body,
 ) -> Reply {
-    let (chunk, failed) = record::parse(&body, now(), login.cluster()).map_err(bad_request)?;
-    drop(body);
+    let parse = move |body: Vec<u8>| {
+        let (chunk, failed) = record::parse(&body, now(), login.cluster())?;
+        let bytes = chunk.bytes;
+        Ok(((chunk, failed), bytes))
+    };
+    let ((chunk, failed), _permit) = app.parse(body, parse).await?;
     let stream = clean_name(&stream);
     let count = chunk.rows.len();
     let status = json!([{ "name": stream, "successful": count, "failed": failed }]);
@@ -340,14 +439,19 @@ async fn write_metrics(
     State(app): State<App>,
     Extension(login): Extension<Login>,
     Path(org): Path<String>,
-    body: Bytes,
+    body: Body,
 ) -> Result<StatusCode, Failure> {
-    // the log keeps the body, so that a restart finds the name of the cluster too
-    let body = match login.cluster() {
-        Some(cluster) => metrics::set_cluster(&body, cluster).map_err(bad_request)?,
-        None => body.to_vec(),
+    let parse = move |body: Vec<u8>| {
+        // the log keeps the body, so that a restart finds the name of the cluster too
+        let body = match login.cluster() {
+            Some(cluster) => metrics::set_cluster(&body, cluster)?,
+            None => body,
+        };
+        let chunk = metrics::parse(&body)?;
+        let bytes = chunk.bytes;
+        Ok(((chunk, body), bytes))
     };
-    let chunk = metrics::parse(&body).map_err(bad_request)?;
+    let ((chunk, body), _permit) = app.parse(body, parse).await?;
     let _: Kept = write(&app, &org, Data::Metrics { chunk, body }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -823,6 +927,45 @@ mod tests {
         let form = br#"{"name":"berlin","password":"b"}"#.to_vec();
         let status = send("POST", "/auth/login", "berlin:b", form).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn requests_to_write_share_a_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::for_test(dir.path());
+        let engine = Engine::open(config.clone()).await.unwrap();
+        let app = app(engine, config).unwrap();
+        let send = async |uri: &str, body: Vec<u8>| {
+            let login = format!("Basic {}", BASE64_STANDARD.encode("u:p"));
+            let request = axum::http::Request::post(uri).header(header::AUTHORIZATION, login);
+            let request = request.body(Body::from(body)).unwrap();
+            let reply = routes(app.clone()).oneshot(request).await.unwrap();
+            let status = reply.status();
+            let body = axum::body::to_bytes(reply.into_body(), 1 << 20).await;
+            (status, String::from_utf8(body.unwrap().to_vec()).unwrap())
+        };
+        let (logs, metrics) = ("/api/o/s/_json", "/api/o/prometheus/api/v1/write");
+        // the agent has to know that this comes from the server
+        let refused = r#"{"code":413,"#;
+        for (uri, body) in [
+            (logs, vec![b' '; MAX_BODY + 1]),
+            (logs, format!("[{}{{}}]", "{},".repeat(5_000_000)).into()),
+            (metrics, vec![0; MAX_BODY + 1]),
+        ] {
+            let (status, text) = send(uri, body).await;
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+            assert!(text.starts_with(refused), "{text}");
+        }
+        assert_eq!(send(logs, b"{".to_vec()).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(send(logs, vec![b' '; MAX_BODY]).await.0, StatusCode::OK);
+        // all of it has been given back
+        assert_eq!(app.memory.available_permits(), WRITE_MEMORY >> 10);
+        let held = app.reserve(WRITE_MEMORY - (8 << 10)).unwrap();
+        assert_eq!(send(logs, b"{}".to_vec()).await.0, StatusCode::OK);
+        let (status, _) = send(logs, vec![b' '; 1 << 20]).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        drop(held);
+        assert_eq!(send(logs, vec![b' '; 1 << 20]).await.0, StatusCode::OK);
     }
 
     #[tokio::test(flavor = "multi_thread")]

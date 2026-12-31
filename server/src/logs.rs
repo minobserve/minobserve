@@ -115,6 +115,9 @@ impl Logs {
         let mut state = self.state.write().unwrap();
         let state = &mut *state;
         for (name, kind) in &chunk.fields {
+            if state.fields.len() >= MAX_FIELDS && state.extra.len() >= MAX_NAMES {
+                break;
+            }
             if state.fields.iter().any(|(known, _)| known == name) {
                 continue;
             }

@@ -317,7 +317,7 @@ impl Write {
                 chunk: record::Chunk::decode(&body)?,
             },
             METRICS => Data::Metrics {
-                chunk: metrics::parse(&body).ok()?,
+                chunk: metrics::parse_saved(&body).ok()?,
                 body: vec![],
             },
             _ => return None,
@@ -512,7 +512,12 @@ impl Engine {
         // opened here since the thread of the log cannot wait for the disk
         let opened = self.open_store(&org, &data).await;
         opened.map_err(|e| format!("The stream cannot be opened: {e}"))?;
-        let record = Write::encode(&org, &data).map_err(|e| e.to_string())?;
+        // a large one would keep other requests waiting
+        let encoding = tokio::task::spawn_blocking(move || {
+            Write::encode(&org, &data).map(|record| (org, data, record))
+        });
+        let encoded = encoding.await.map_err(|e| e.to_string())?;
+        let (org, data, record) = encoded.map_err(|e| e.to_string())?;
         let size = record.len();
         let (reply, result) = oneshot::channel();
         let write = Write {

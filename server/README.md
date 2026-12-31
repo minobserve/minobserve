@@ -31,6 +31,16 @@ the disk, the server refuses writes with status 503 until there is space again, 
 Clients have to send refused writes again, as [minobserve-agent](../agent) does. A record can then
 arrive twice.
 
+## Limits of a write
+
+- A request can have 32 MB after decompression, and its records can need 64 MB of memory. Otherwise
+  the reply has status 413, and the client has to send fewer records at once.
+- All requests together can need about 100 MB. Beyond that they get status 503, and a client that
+  sends nothing for 30 seconds in the middle of a request gets 408. Both can be sent again.
+- A log record can have 1000 fields. More of them, and those whose name has more than 256 bytes, are
+  together in the field `more_fields` as JSON text. Objects that would exceed these limits stay JSON
+  text too, as does a record or field with more than 10,000 values. Nothing is left out.
+
 ## Clusters
 
 With `MINOBSERVE_CLUSTERS_FILE`, many clusters can send to one server. The file has a line
