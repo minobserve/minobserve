@@ -54,6 +54,36 @@ fn split_container(line: &[u8]) -> Option<Container<'_>> {
     })
 }
 
+/// How the server writes a name.
+fn clean_name(name: &str) -> String {
+    let chars = name.chars();
+    let chars = chars.map(|c| if c.is_alphanumeric() { c } else { '_' });
+    chars.flat_map(char::to_lowercase).collect()
+}
+
+/// Gives another name to each field that would become one of these on the server, which also joins
+/// the names of nested fields.
+fn rename(prefix: &str, record: &mut Map<String, Value>, names: &[String]) {
+    let mut taken = vec![];
+    for (name, value) in record.iter_mut() {
+        let clean = format!("{prefix}{}", clean_name(name));
+        match value {
+            Value::Object(nested) => rename(&format!("{clean}_"), nested, names),
+            _ if names.contains(&clean) => taken.push((name.clone(), clean)),
+            _ => {}
+        }
+    }
+    for (name, mut clean) in taken {
+        let mut new = name.clone();
+        while names.contains(&clean) || record.contains_key(&new) {
+            new.push('_');
+            clean.push('_');
+        }
+        let value = record.remove(&name).unwrap_or_default();
+        record.insert(new, value);
+    }
+}
+
 pub fn write(
     out: &mut Vec<u8>,
     labels: &Labels,
@@ -66,7 +96,11 @@ pub fn write(
         true => serde_json::from_str(&message).unwrap_or_default(),
         false => Map::new(),
     };
-    if record.is_empty() {
+    if !record.is_empty() {
+        let mut names: Vec<_> = labels.keys().map(|name| clean_name(name)).collect();
+        names.extend(stream.map(|_| "stream".into()));
+        rename("", &mut record, &names);
+    } else {
         record.insert("message".into(), Value::String(message.into_owned()));
     }
     let labels = labels.iter().map(|(k, v)| (k.as_str(), v.as_str()));
@@ -188,6 +222,30 @@ mod tests {
         );
         assert_eq!((records[1]["node_"].as_i64(), records.len()), (Some(1), 2));
         assert_eq!(read("one\ntwo", true, false).0.len(), 2);
+    }
+
+    #[test]
+    fn no_spelling_replaces_a_label() {
+        let labels = Labels::from([("My_node".into(), "real".into())]);
+        for line in [
+            r#"{"My_node":1}"#,
+            r#"{"my~node":1}"#,
+            r#"{"MY-NODE":1}"#,
+            r#"{"my":{"node":1}}"#,
+            r#"{"My":{"Node":1,"Node_":2}}"#,
+        ] {
+            let mut out = vec![];
+            append(&mut out, line.as_bytes(), true, false, &labels);
+            let record: Map<String, Value> = serde_json::from_slice(&out).unwrap();
+            assert_eq!(record["My_node"], "real");
+            let nested = record.values().filter_map(Value::as_object);
+            let nested = nested.flat_map(|n| n.iter().map(|(k, v)| (format!("my_{k}"), v)));
+            let all = record.iter().map(|(name, value)| (name.clone(), value));
+            let all: Vec<_> = all.chain(nested).collect();
+            let has = |name: &str| all.iter().filter(|(n, _)| clean_name(n) == name).count();
+            assert_eq!(has("my_node"), 1, "{line}");
+            assert!(all.iter().any(|(_, value)| value.as_i64() == Some(1)));
+        }
     }
 
     #[test]

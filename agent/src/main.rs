@@ -8,13 +8,14 @@ mod files;
 mod http;
 mod journal;
 mod metrics;
+mod open;
 mod records;
 mod system;
 
 use std::{
     collections::VecDeque,
     error::Error,
-    fs::{self, File},
+    fs::File,
     panic, process, thread,
     time::{Duration, Instant},
 };
@@ -25,6 +26,7 @@ use delivery::{Delivery, Refused};
 use files::Collector;
 use http::Client;
 use metrics::Requests;
+use minobserve_core::private::create_private_dir;
 use system::System;
 
 const MIN_RETRY: Duration = Duration::from_secs(1);
@@ -178,7 +180,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         unsafe { libc::signal(signal, stop as *const () as libc::sighandler_t) };
     }
     let config = Config::from_env()?;
-    fs::create_dir_all(&config.data_dir)?;
+    create_private_dir(&config.data_dir)?;
     let lock = File::create(config.data_dir.join("lock"))?;
     lock.try_lock()
         .map_err(|e| format!("Another agent uses this directory: {e}"))?;

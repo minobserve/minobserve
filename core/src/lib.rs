@@ -13,4 +13,5 @@ pub mod disk;
 pub mod frame;
 pub mod journal;
 pub mod lines;
+pub mod private;
 pub mod queue;
