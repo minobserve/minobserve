@@ -41,6 +41,8 @@ pub struct Config {
     pub password: String,
     /// A file with the logins of the clusters that can only write.
     pub clusters_file: Option<PathBuf>,
+    /// The same logins without a file.
+    pub clusters: Option<String>,
     pub gateway: Option<Gateway>,
     /// How long a write waits for others to share its fsync.
     pub sync_delay: Duration,
@@ -107,6 +109,9 @@ impl Config {
         let sync_delay = if log_on_s3 { 1000 } else { 50 };
         let max_disk: u64 = number("MINOBSERVE_MAX_DISK_MB", 0)?;
         let user = required("MINOBSERVE_USER")?;
+        if var("MINOBSERVE_CLUSTERS").is_some() && var("MINOBSERVE_CLUSTERS_FILE").is_some() {
+            return Err("Only one of MINOBSERVE_CLUSTERS and _CLUSTERS_FILE can be set".into());
+        }
         Ok(Self {
             addr: format!(
                 "{}:{}",
@@ -120,6 +125,7 @@ impl Config {
             user,
             password: required("MINOBSERVE_PASSWORD")?,
             clusters_file: var("MINOBSERVE_CLUSTERS_FILE").map(PathBuf::from),
+            clusters: var("MINOBSERVE_CLUSTERS"),
             sync_delay: Duration::from_millis(number("MINOBSERVE_SYNC_DELAY_MS", sync_delay)?),
             memory_limit: (number::<u64>("MINOBSERVE_MEMORY_MB", 4)?.max(1) * MB) as usize,
             flush_interval: Duration::from_secs(number("MINOBSERVE_FLUSH_SECONDS", 600)?),
@@ -140,6 +146,7 @@ impl Config {
             user: "u".into(),
             password: "p".into(),
             clusters_file: None,
+            clusters: None,
             gateway: None,
             sync_delay: Duration::ZERO,
             memory_limit: 16 << 20,

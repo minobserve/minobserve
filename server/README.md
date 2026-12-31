@@ -13,7 +13,7 @@ TLS: put it behind a proxy if others can reach the network.
 | Variable | Default | |
 |---|---|---|
 | `MINOBSERVE_USER`, `MINOBSERVE_PASSWORD` | | the login, required |
-| `MINOBSERVE_CLUSTERS_FILE` | | logins for other clusters, see [below](#clusters) |
+| `MINOBSERVE_CLUSTERS_FILE` or `MINOBSERVE_CLUSTERS` | | the logins of agents, which can only write, see [below](#clusters) |
 | `MINOBSERVE_GATEWAY_PASSWORD` | off | lets a gateway name the cluster, see [below](#client-certificates) |
 | `MINOBSERVE_CLUSTER_HEADER` | `x-mo-cluster` | the header in which it does so |
 | `MINOBSERVE_ADDR`, `MINOBSERVE_PORT` | `0.0.0.0`, `5080` | |
@@ -41,7 +41,11 @@ berlin-3:a-long-random-password
 paris-1:another-one
 ```
 
-The agents of a cluster get its name as `MINOBSERVE_USER`, and its password.
+`MINOBSERVE_CLUSTERS` has the same without a file, with spaces between the clusters. It cannot change
+without a restart.
+
+The agents of a cluster get its name as `MINOBSERVE_USER`, and its password. No agent needs the main
+login, with which whoever has the device could read all logs.
 
 - Such a login can only write. It cannot search, list anything, or log in to the UI.
 - The server gives each log record the field `cluster` with this name, and each metric the label
@@ -113,7 +117,7 @@ and delete below its address.
 
 With OpenBao or Vault as the issuer, its agent keeps the token file fresh. The agent reads the token
 again every `static_secret_render_interval`, by default 5 minutes. For tokens of an hour, 30 minutes
-are enough. [tests/edge-s3/run.sh](../tests/s3/run.sh) has a complete example.
+are enough. [tests/s3/run.sh](../tests/s3/run.sh) has a complete example.
 
 ### When the disk does not last
 

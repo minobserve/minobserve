@@ -105,11 +105,17 @@ fn bad_request(message: impl Into<String>) -> Failure {
 type Reply = Result<Json<Value>, Failure>;
 
 pub fn router(engine: Arc<Engine>, config: Config) -> io::Result<Router> {
-    let clusters = config.clusters_file.clone();
-    let clusters = clusters.map(|path| Clusters::open(path, &config.user));
+    let clusters = match (&config.clusters_file, &config.clusters) {
+        (Some(path), _) => Some(Clusters::open(path.clone(), &config.user)?),
+        (None, Some(text)) => {
+            let clusters = Clusters::from_text(text, &config.user);
+            Some(clusters.map_err(|e| io::Error::other(format!("MINOBSERVE_CLUSTERS: {e}")))?)
+        }
+        (None, None) => None,
+    };
     let app = App {
         engine,
-        clusters: clusters.transpose()?.map(Arc::new),
+        clusters: clusters.map(Arc::new),
         config: Arc::new(config),
     };
     let prometheus = Router::new()

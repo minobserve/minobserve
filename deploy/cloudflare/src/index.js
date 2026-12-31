@@ -9,21 +9,11 @@ const IDLE_MS = 15 * 60 * 1000;
 const START_MS = 60 * 1000;
 const STOP_MS = 30 * 1000;
 
-// The list of clusters is a file for the server, but only a secret here.
-const COMMAND = `
-if [ -n "$CLUSTERS" ]; then
-	(umask 077 && printf '%s\\n' "$CLUSTERS" >/clusters) || exit 1
-	export MINOBSERVE_CLUSTERS_FILE=/clusters
-	unset CLUSTERS
-fi
-exec /minobserve-server`;
-
 function settings(env) {
 	const isForServer = ([name, value]) =>
 		/^(MINOBSERVE|AWS)_/.test(name) && typeof value === "string";
 	return {
 		...Object.fromEntries(Object.entries(env).filter(isForServer)),
-		...(env.CLUSTERS && { CLUSTERS: env.CLUSTERS }),
 		MINOBSERVE_PORT: String(PORT),
 		MINOBSERVE_S3_LOG: "1",
 	};
@@ -78,7 +68,7 @@ export class Server extends DurableObject {
 		const image = container.images.server;
 		const env = settings(this.env);
 		const instance = this.env.INSTANCE || "lite";
-		const config = await digest([image, env, instance, COMMAND]);
+		const config = await digest([image, env, instance]);
 		// a container outlives the deployment of another image or other settings
 		if (container.running && (await container.inspect())?.labels?.config !== config) {
 			await this.#stop();
@@ -88,7 +78,7 @@ export class Server extends DurableObject {
 				image,
 				instance,
 				env,
-				entrypoint: ["/bin/sh", "-c", COMMAND],
+				entrypoint: ["/minobserve-server"],
 				// for R2
 				enableInternet: true,
 				labels: { config },

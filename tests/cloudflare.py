@@ -91,7 +91,7 @@ def set_secrets():
     }
     with open(f"{app}/.dev.vars", "w") as file:
         file.write("".join(f'{name}="{value}"\n' for name, value in secrets.items()))
-        file.write('CLUSTERS="# all of them\nberlin-3:b\nparis:p"\n')
+        file.write('MINOBSERVE_CLUSTERS="# all of them\nberlin-3:b\nparis:p"\n')
 
 
 written, is_over = 0, False
@@ -130,7 +130,7 @@ try:
     shutil.copytree(f"{root}/deploy/cloudflare", app, ignore=shutil.ignore_patterns("node_modules", ".*"))
     if os.path.exists(f"{root}/deploy/cloudflare/node_modules"):
         os.symlink(f"{root}/deploy/cloudflare/node_modules", f"{app}/node_modules")
-    os.mkdir(f"{work}/image")
+    os.makedirs(f"{work}/image/data")
     shutil.copy(os.environ["BIN"] + "/minobserve-server", f"{work}/image")
     with open(f"{app}/wrangler.jsonc") as file:
         config = file.read()
