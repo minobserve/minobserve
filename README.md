@@ -17,12 +17,20 @@ waits for the disk.
 
 ```sh
 ./build.sh       # both images; FEATURES=s3 and ARCH=arm64 are possible
-docker run -d -p 5080:5080 -v server:/data \
+docker network create minobserve
+docker run -d --restart unless-stopped --name server --network minobserve \
+    -p 5080:5080 -v server:/data \
     -e MINOBSERVE_USER=admin -e MINOBSERVE_PASSWORD=... minobserve-server
-docker run -d -v agent:/data -v /var/log:/var/log:ro -e MINOBSERVE_URL=http://server:5080 \
+docker run -d --restart unless-stopped --name agent --network minobserve \
+    -v agent:/data -v /var/log:/var/log:ro -e MINOBSERVE_URL=http://server:5080 \
     -e MINOBSERVE_USER=admin -e MINOBSERVE_PASSWORD=... \
     -e MINOBSERVE_LOGS='/var/log/*.log' minobserve-agent
 ```
+
+On another machine, the agent needs no network of its own, only the address of the server. For the
+logs of other containers, also give it `-v /var/lib/docker/containers:/var/lib/docker/containers:ro`
+and the files `/var/lib/docker/containers/*/*-json.log`. Their records have the text in `log`, and
+the ID of the container only as part of `file`.
 
 One server can take the data of many clusters. Each gets a [login of its own](server#clusters), which
 can only write, and by which the server marks all its logs and metrics.
