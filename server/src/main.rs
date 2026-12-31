@@ -22,6 +22,7 @@ mod engine;
 mod files;
 mod http;
 mod index;
+mod logins;
 mod logs;
 mod metrics;
 mod promql;
@@ -29,6 +30,7 @@ mod record;
 mod remote;
 mod remote_log;
 mod search;
+mod serve;
 mod summary;
 mod table;
 mod words;
@@ -98,7 +100,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let uploads = tokio::spawn(engine.clone().upload());
     let mut terminate = signal(SignalKind::terminate())?;
     tokio::select! {
-        result = axum::serve(listener, router) => result?,
+        result = serve::serve(listener, router) => result?,
         result = maintenance => result?,
         result = uploads => result?,
         () = superseded.lost() => return Err("Another server has taken over the address on S3".into()),

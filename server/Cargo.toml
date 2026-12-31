@@ -14,6 +14,8 @@ base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 futures = "0.3"
 hmac = "0.12"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
 lance-core = { version = "=15.0.0", default-features = false }
 lance-encoding = { version = "=15.0.0", default-features = false }
 lance-file = { version = "=15.0.0", default-features = false }
