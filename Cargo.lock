@@ -2357,6 +2357,7 @@ dependencies = [
  "glob",
  "libc",
  "minobserve-core",
+ "rustls",
  "serde",
  "serde_json",
  "snap",

@@ -1,11 +1,22 @@
-use std::{fs, io, time::Duration};
+use std::{
+    fs, io,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, SystemTime},
+};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
+use rustls::{
+    crypto::aws_lc_rs::default_provider,
+    pki_types::{CertificateDer, PrivateKeyDer},
+    sign::CertifiedKey,
+};
 use serde_json::Value;
 use ureq::{
     Agent,
     http::StatusCode,
-    tls::{Certificate, PemItem, RootCerts, TlsConfig, parse_pem},
+    tls::{Certificate, ClientCert, PemItem, PrivateKey, RootCerts, TlsConfig, parse_pem},
 };
 
 use crate::{
@@ -16,24 +27,87 @@ use crate::{
 /// What a target may reply at most.
 const MAX_REPLY: u64 = 32 << 20;
 
-pub struct Client {
+/// What changes with a file.
+type Version = Option<(SystemTime, u64, u64)>;
+
+struct Sender {
+    /// Those of the files with certificates, from before they were read.
+    versions: Vec<Version>,
     agent: Agent,
-    url: String,
-    stream: String,
-    login: String,
 }
 
-fn certificates(config: &Config) -> io::Result<RootCerts> {
-    let Some(path) = &config.ca_file else {
-        return Ok(RootCerts::WebPki);
-    };
-    let mut found: Vec<Certificate<'static>> = vec![];
-    for item in parse_pem(&fs::read(path)?) {
+pub struct Client {
+    config: Config,
+    sender: Mutex<Sender>,
+    /// Without the client certificate, which is not for the targets.
+    scraper: Agent,
+    login: Option<String>,
+}
+
+fn version(path: &PathBuf) -> Version {
+    let metadata = fs::metadata(path).ok()?;
+    Some((metadata.modified().ok()?, metadata.len(), metadata.ino()))
+}
+
+fn versions(config: &Config) -> Vec<Version> {
+    let pair = config
+        .client_cert
+        .iter()
+        .flat_map(|(cert, key)| [cert, key]);
+    config.ca_file.iter().chain(pair).map(version).collect()
+}
+
+fn read(path: &Path) -> io::Result<Vec<u8>> {
+    fs::read(path).map_err(|e| io::Error::other(format!("{}: {e}", path.display())))
+}
+
+fn certificates(path: &Path) -> io::Result<Vec<Certificate<'static>>> {
+    let mut found = vec![];
+    for item in parse_pem(&read(path)?) {
         if let PemItem::Certificate(certificate) = item.map_err(io::Error::other)? {
             found.push(certificate);
         }
     }
-    Ok(RootCerts::new_with_certs(&found))
+    match found.is_empty() {
+        true => Err(io::Error::other(format!(
+            "{} has no certificate",
+            path.display()
+        ))),
+        false => Ok(found),
+    }
+}
+
+fn client_cert(cert: &Path, key: &Path) -> io::Result<ClientCert> {
+    let chain = certificates(cert)?;
+    let invalid = |e: String| io::Error::other(format!("{}: {e}", key.display()));
+    let key = PrivateKey::from_pem(&read(key)?).map_err(|e| invalid(e.to_string()))?;
+    // ureq panics if they do not belong together, as between the writes of two new files
+    let der = chain.iter().map(|c| CertificateDer::from(c.der().to_vec()));
+    PrivateKeyDer::try_from(key.der())
+        .map_err(|e| invalid(e.to_string()))
+        .and_then(|key| {
+            CertifiedKey::from_der(der.collect(), key.clone_key(), &default_provider())
+                .map_err(|e| invalid(e.to_string()))
+        })?;
+    Ok(ClientCert::new_with_certs(&chain, key))
+}
+
+fn agent(config: &Config, is_sender: bool) -> io::Result<Agent> {
+    let roots = match &config.ca_file {
+        Some(path) => RootCerts::new_with_certs(&certificates(path)?),
+        None => RootCerts::WebPki,
+    };
+    let pair = config.client_cert.as_ref().filter(|_| is_sender);
+    let pair = pair.map(|(cert, key)| client_cert(cert, key)).transpose()?;
+    let tls = TlsConfig::builder().root_certs(roots).client_cert(pair);
+    let agent = Agent::config_builder()
+        .tls_config(tls.build())
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(60)))
+        .build();
+    Ok(agent.into())
 }
 
 /// Something on the way, such as the login page of a network, may also reply with a success.
@@ -49,39 +123,58 @@ fn is_saved(kind: Kind, status: StatusCode, body: &str) -> bool {
 
 impl Client {
     pub fn new(config: &Config) -> io::Result<Self> {
-        let tls = TlsConfig::builder().root_certs(certificates(config)?);
-        let agent = Agent::config_builder()
-            .tls_config(tls.build())
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_global(Some(Duration::from_secs(60)))
-            .build();
-        let login = format!("{}:{}", config.user, config.password);
+        let login = config.login.as_ref();
+        let login = login.map(|(user, password)| format!("{user}:{password}"));
         Ok(Self {
-            agent: agent.into(),
-            url: config.url.clone(),
-            stream: config.stream.clone(),
-            login: format!("Basic {}", BASE64_STANDARD.encode(login)),
+            config: config.clone(),
+            sender: Mutex::new(Sender {
+                versions: versions(config),
+                agent: agent(config, true)?,
+            }),
+            scraper: agent(config, false)?,
+            login: login.map(|login| format!("Basic {}", BASE64_STANDARD.encode(login))),
         })
+    }
+
+    /// Uses the certificates as they are now. While they are not valid, the last valid ones count.
+    fn sender(&self) -> Agent {
+        let mut sender = self.sender.lock().expect("no thread panics with this");
+        let versions = versions(&self.config);
+        if versions != sender.versions {
+            sender.versions = versions;
+            match agent(&self.config, true) {
+                Ok(agent) => {
+                    println!("The certificates have been read again");
+                    sender.agent = agent;
+                }
+                Err(error) => eprintln!("The certificates stay as they were: {error}"),
+            }
+        }
+        sender.agent.clone()
     }
 
     /// Returns without an error only if the server has said that it has saved the payload.
     pub fn send(&self, payload: &[u8]) -> Result<(), String> {
         let (header, body) = Header::parse(payload).ok_or("The payload has no header")?;
         let (path, encoding, content_type) = match header.kind {
-            Kind::Logs => (format!("{}/_json", self.stream), "zstd", "application/json"),
+            Kind::Logs => (
+                format!("{}/_json", self.config.stream),
+                "zstd",
+                "application/json",
+            ),
             Kind::Metrics => {
                 let path = "prometheus/api/v1/write".to_string();
                 (path, "snappy", "application/x-protobuf")
             }
         };
-        let request = self
-            .agent
-            .post(format!("{}/{path}", self.url))
-            .header("Authorization", &self.login)
+        let mut request = self
+            .sender()
+            .post(format!("{}/{path}", self.config.url))
             .header("Content-Encoding", encoding)
             .header("Content-Type", content_type);
+        if let Some(login) = &self.login {
+            request = request.header("Authorization", login);
+        }
         let mut reply = request.send(body).map_err(|e| e.to_string())?;
         let status = reply.status();
         let text = reply
@@ -99,7 +192,7 @@ impl Client {
 
     pub fn scrape(&self, url: &str) -> Result<String, String> {
         let accept = "text/plain;version=0.0.4";
-        let request = self.agent.get(url).header("Accept", accept);
+        let request = self.scraper.get(url).header("Accept", accept);
         let timeout = Some(Duration::from_secs(10));
         let request = request.config().timeout_global(timeout).build();
         let mut reply = request.call().map_err(|e| e.to_string())?;

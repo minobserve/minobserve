@@ -39,8 +39,8 @@ use sha2::Sha256;
 use tower_http::decompression::RequestDecompressionLayer;
 
 use crate::{
-    clusters::Clusters,
-    config::Config,
+    clusters::{self, Clusters},
+    config::{Config, GATEWAY},
     engine::{Data, Engine, Kept, clean_name, now},
     metrics::{self, Labels, Metrics, Summary},
     promql::{self, Output, Series},
@@ -177,6 +177,21 @@ impl App {
             .then(|| Login::Cluster(user.to_string()))
     }
 
+    /// The cluster that a gateway names, if this is the login of the gateway.
+    fn gateway_login(&self, user: &str, password: &str, headers: &HeaderMap) -> Option<Login> {
+        let gateway = self.config.gateway.as_ref()?;
+        if user != GATEWAY || !self.is_same(password, &gateway.password) {
+            return None;
+        }
+        let mut names = headers.get_all(&gateway.header).iter();
+        // a second one can come from a client, through a gateway that only adds its own
+        let (Some(name), None) = (names.next(), names.next()) else {
+            return None;
+        };
+        let name = name.to_str().ok().filter(|name| clusters::is_name(name))?;
+        Some(Login::Cluster(name.to_string()))
+    }
+
     fn session(&self) -> String {
         let end = (now() / SECOND + SESSION_SECONDS).to_string();
         let signature = self.signature(&end).finalize().into_bytes();
@@ -199,7 +214,9 @@ impl App {
             let decoded = BASE64_STANDARD.decode(basic).unwrap_or_default();
             let decoded = String::from_utf8(decoded).unwrap_or_default();
             let (user, password) = decoded.split_once(':')?;
-            return self.login(user, password);
+            return self
+                .login(user, password)
+                .or_else(|| self.gateway_login(user, password, headers));
         }
         let mut cookies = text(header::COOKIE).unwrap_or_default().split("; ");
         let is_session = cookies.any(|cookie| {
@@ -699,9 +716,11 @@ async fn metadata(State(app): State<App>, Path(org): Path<String>) -> Json<Value
 
 #[cfg(test)]
 mod tests {
+    use axum::http::HeaderName;
     use tower::ServiceExt;
 
     use super::*;
+    use crate::config::Gateway;
 
     #[tokio::test(flavor = "multi_thread")]
     async fn takes_requests_with_the_headers_of_vector() {
@@ -804,5 +823,56 @@ mod tests {
         let form = br#"{"name":"berlin","password":"b"}"#.to_vec();
         let status = send("POST", "/auth/login", "berlin:b", form).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_the_gateway_can_name_a_cluster() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::for_test(dir.path());
+        let engine = Engine::open(config.clone()).await.unwrap();
+        let without = router(engine.clone(), config.clone()).unwrap();
+        config.gateway = Some(Gateway {
+            password: "g".into(),
+            header: HeaderName::from_static("x-mo-cluster"),
+        });
+        let with = router(engine.clone(), config).unwrap();
+        let send = async |router: &Router, uri: &str, login: &str, names: &[&str]| {
+            let login = format!("Basic {}", BASE64_STANDARD.encode(login));
+            let mut request = axum::http::Request::post(uri).header(header::AUTHORIZATION, login);
+            for name in names {
+                request = request.header("X-Mo-Cluster", *name);
+            }
+            let request = request.body(Body::from(r#"[{"n":1}]"#)).unwrap();
+            router.clone().oneshot(request).await.unwrap().status()
+        };
+        let uri = "/api/o/s/_json";
+        assert_eq!(
+            send(&with, uri, "gateway:g", &["berlin-3"]).await,
+            StatusCode::OK
+        );
+        // the main login has no cluster, whatever the header says
+        assert_eq!(send(&with, uri, "u:p", &["paris"]).await, StatusCode::OK);
+        for (router, login, names) in [
+            (&without, "gateway:g", &["berlin-3"][..]),
+            (&with, "gateway:x", &["berlin-3"]),
+            (&with, "berlin-3:g", &["berlin-3"]),
+            (&with, "gateway:g", &[]),
+            (&with, "gateway:g", &[""]),
+            (&with, "gateway:g", &["paris", "berlin-3"]),
+            (&with, "gateway:g", &["paris, berlin-3"]),
+            (&with, "gateway:g", &["CN=berlin-3"]),
+        ] {
+            let status = send(router, uri, login, names).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{login} {names:?}");
+        }
+        let status = send(&with, "/api/o/_query", "gateway:g", &["berlin-3"]).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let stream = engine.log_stream("o", "s").unwrap();
+        for (text, expected) in [("", 2), ("cluster=berlin-3", 1), ("cluster=paris", 0)] {
+            let search = Search::new(&stream, text, 0, i64::MAX);
+            let found = search.records(0, 10).await.unwrap().len();
+            assert_eq!(found, expected, "{text}");
+        }
     }
 }

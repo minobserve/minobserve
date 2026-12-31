@@ -15,9 +15,23 @@
 
 use std::{env, path::PathBuf, str::FromStr, time::Duration};
 
+use axum::http::HeaderName;
+
 use crate::remote::Remote;
 
 const MB: u64 = 1 << 20;
+
+/// The name in the login of a gateway.
+pub const GATEWAY: &str = "gateway";
+
+/// Something in front of the server that knows the cluster of a request, such as from the
+/// certificate of the client.
+#[derive(Clone, Debug)]
+pub struct Gateway {
+    pub password: String,
+    /// The header with the name of the cluster, which counts only with the password.
+    pub header: HeaderName,
+}
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -27,6 +41,7 @@ pub struct Config {
     pub password: String,
     /// A file with the logins of the clusters that can only write.
     pub clusters_file: Option<PathBuf>,
+    pub gateway: Option<Gateway>,
     /// How long a write waits for others to share its fsync.
     pub sync_delay: Duration,
     /// How much may be only in memory and the log before it is written to files.
@@ -54,6 +69,26 @@ fn number<T: FromStr>(name: &str, default: T) -> Result<T, String> {
     }
 }
 
+fn gateway(user: &str) -> Result<Option<Gateway>, String> {
+    let name = var("MINOBSERVE_CLUSTER_HEADER");
+    let Some(password) = var("MINOBSERVE_GATEWAY_PASSWORD") else {
+        return match name {
+            Some(_) => Err("MINOBSERVE_CLUSTER_HEADER needs MINOBSERVE_GATEWAY_PASSWORD".into()),
+            None => Ok(None),
+        };
+    };
+    if user == GATEWAY {
+        return Err(format!(
+            "MINOBSERVE_USER cannot be {GATEWAY}, the name of the gateway"
+        ));
+    }
+    let name = name.unwrap_or("x-mo-cluster".into());
+    let header = name
+        .parse()
+        .map_err(|_| format!("MINOBSERVE_CLUSTER_HEADER={name} is not the name of a header"))?;
+    Ok(Some(Gateway { password, header }))
+}
+
 impl Config {
     pub fn from_env() -> Result<Self, String> {
         let required = |name: &str| var(name).ok_or(format!("{name} has to be set"));
@@ -71,6 +106,7 @@ impl Config {
         // each write to S3 costs money
         let sync_delay = if log_on_s3 { 1000 } else { 50 };
         let max_disk: u64 = number("MINOBSERVE_MAX_DISK_MB", 0)?;
+        let user = required("MINOBSERVE_USER")?;
         Ok(Self {
             addr: format!(
                 "{}:{}",
@@ -80,7 +116,8 @@ impl Config {
             data_dir: var("MINOBSERVE_DATA_DIR")
                 .unwrap_or("./data/".into())
                 .into(),
-            user: required("MINOBSERVE_USER")?,
+            gateway: gateway(&user)?,
+            user,
             password: required("MINOBSERVE_PASSWORD")?,
             clusters_file: var("MINOBSERVE_CLUSTERS_FILE").map(PathBuf::from),
             sync_delay: Duration::from_millis(number("MINOBSERVE_SYNC_DELAY_MS", sync_delay)?),
@@ -103,6 +140,7 @@ impl Config {
             user: "u".into(),
             password: "p".into(),
             clusters_file: None,
+            gateway: None,
             sync_delay: Duration::ZERO,
             memory_limit: 16 << 20,
             flush_interval: Duration::from_secs(600),

@@ -50,6 +50,11 @@ fn version(path: &Path) -> Version {
     Some((metadata.modified().ok()?, metadata.len(), metadata.ino()))
 }
 
+pub fn is_name(name: &str) -> bool {
+    let is_valid = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+    !name.is_empty() && name.chars().all(is_valid)
+}
+
 /// Reads one `name:password` per line. Mistakes are reported by line, since the text is secret.
 fn parse(text: &str, user: &str) -> Result<BTreeMap<String, String>, String> {
     let mut passwords = BTreeMap::new();
@@ -63,8 +68,7 @@ fn parse(text: &str, user: &str) -> Result<BTreeMap<String, String>, String> {
             .split_once(':')
             .filter(|(_, password)| !password.is_empty())
             .ok_or_else(|| problem("it has to be like name:password"))?;
-        let is_valid = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
-        if name.is_empty() || !name.chars().all(is_valid) {
+        if !is_name(name) {
             return Err(problem("a name has letters, digits and -_. only"));
         }
         if name == user {

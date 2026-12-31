@@ -1,0 +1,24 @@
+# For /etc/nginx/templates in the image of nginx, which fills in ${GATEWAY_LOGIN} and ${SERVER}.
+
+# The name of the cluster is the CN in the subject of its certificate.
+map $ssl_client_s_dn $cluster {
+    "~(?:^|(?<!\\\\),)CN=(?<name>[A-Za-z0-9_.-]+)(?:,|$)" $name;
+}
+
+server {
+    listen 443 ssl;
+    ssl_certificate /certs/server.pem;
+    ssl_certificate_key /certs/server.key;
+
+    ssl_client_certificate /certs/clusters-ca.pem;
+    ssl_verify_client on;
+
+    client_max_body_size 32m;
+
+    location / {
+        proxy_pass http://${SERVER};
+        # both replace what the client has sent
+        proxy_set_header X-Mo-Cluster $cluster;
+        proxy_set_header Authorization "Basic ${GATEWAY_LOGIN}";
+    }
+}

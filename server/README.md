@@ -14,6 +14,8 @@ TLS: put it behind a proxy if others can reach the network.
 |---|---|---|
 | `MINOBSERVE_USER`, `MINOBSERVE_PASSWORD` | | the login, required |
 | `MINOBSERVE_CLUSTERS_FILE` | | logins for other clusters, see [below](#clusters) |
+| `MINOBSERVE_GATEWAY_PASSWORD` | off | lets a gateway name the cluster, see [below](#client-certificates) |
+| `MINOBSERVE_CLUSTER_HEADER` | `x-mo-cluster` | the header in which it does so |
 | `MINOBSERVE_ADDR`, `MINOBSERVE_PORT` | `0.0.0.0`, `5080` | |
 | `MINOBSERVE_DATA_DIR` | `./data/`, in the image `/data` | |
 | `MINOBSERVE_MAX_DISK_MB` | 80% of the free space at the start | the oldest records make room for new ones |
@@ -52,6 +54,30 @@ The agents of a cluster get its name as `MINOBSERVE_USER`, and its password.
 
 The passwords and data are only as safe as the way to the server. It has no TLS, so clusters
 elsewhere need a proxy with HTTPS in front of it.
+
+### Client certificates
+
+Clusters can also identify themselves with client certificates. A gateway, such as nginx or HAProxy,
+checks them, and tells the server the name of the cluster in a header:
+
+```
+X-Mo-Cluster: berlin-3
+Authorization: Basic ...        # gateway:PASSWORD in base64
+```
+
+This is off until `MINOBSERVE_GATEWAY_PASSWORD` is set. The header counts only together with the login
+`gateway` and this password, so that nobody else who can reach the server can name a cluster. A
+request without the header, with two of them, or with a name that has other characters than letters,
+digits and `-_.` gets status 401. All else is as with the logins above, which also go on working for
+agents that reach the server another way. A new cluster needs only a certificate.
+
+[deploy/gateway](../deploy/gateway) has examples for nginx and HAProxy that take the name from the CN of
+the certificate. For other gateways:
+
+- It has to replace both headers if the client has sent them, not add its own.
+- It has to accept bodies of 32 MB.
+- The UI needs another host name or port without client certificates, where the gateway does not
+  set these headers.
 
 ## S3
 

@@ -4,10 +4,12 @@ use std::{collections::BTreeMap, env, path::PathBuf, str::FromStr, time::Duratio
 pub struct Config {
     /// The server with its organization, such as `http://server:5080/api/default`.
     pub url: String,
-    pub user: String,
-    pub password: String,
+    /// Name and password, which a client certificate can replace.
+    pub login: Option<(String, String)>,
     /// The certificates to trust in place of the public ones.
     pub ca_file: Option<PathBuf>,
+    /// The certificate of the agent and its key.
+    pub client_cert: Option<(PathBuf, PathBuf)>,
     pub data_dir: PathBuf,
     /// How much may wait for the server. Beyond it, the agent stops reading until there is room.
     pub max_disk: u64,
@@ -49,6 +51,15 @@ fn labels(name: &str) -> Result<BTreeMap<String, String>, String> {
     labels.ok_or(format!("{name} has to be like node=a,site=b"))
 }
 
+/// Two settings that make sense only together.
+fn pair(first: &str, second: &str) -> Result<Option<(String, String)>, String> {
+    match (var(first), var(second)) {
+        (Some(a), Some(b)) => Ok(Some((a, b))),
+        (None, None) => Ok(None),
+        _ => Err(format!("{first} and {second} have to be set together")),
+    }
+}
+
 impl Config {
     pub fn from_env() -> Result<Self, String> {
         let required = |name: &str| var(name).ok_or(format!("{name} has to be set"));
@@ -56,9 +67,10 @@ impl Config {
         let org = var("MINOBSERVE_ORG").unwrap_or("default".into());
         let config = Self {
             url: format!("{}/api/{org}", server.trim_end_matches('/')),
-            user: required("MINOBSERVE_USER")?,
-            password: required("MINOBSERVE_PASSWORD")?,
+            login: pair("MINOBSERVE_USER", "MINOBSERVE_PASSWORD")?,
             ca_file: var("MINOBSERVE_CA_FILE").map(PathBuf::from),
+            client_cert: pair("MINOBSERVE_CERT_FILE", "MINOBSERVE_KEY_FILE")?
+                .map(|(cert, key)| (cert.into(), key.into())),
             data_dir: var("MINOBSERVE_DATA_DIR")
                 .unwrap_or("./data/".into())
                 .into(),
@@ -70,6 +82,12 @@ impl Config {
             scrape_interval: Duration::from_secs(number("MINOBSERVE_SCRAPE_INTERVAL", 60)?.max(1)),
             labels: labels("MINOBSERVE_LABELS")?,
         };
+        if config.login.is_none() && config.client_cert.is_none() {
+            return Err("MINOBSERVE_USER or MINOBSERVE_CERT_FILE has to be set".into());
+        }
+        if config.client_cert.is_some() && !config.url.starts_with("https://") {
+            return Err("MINOBSERVE_CERT_FILE needs a MINOBSERVE_URL with https".into());
+        }
         if config.logs.is_empty() && config.scrape.is_empty() {
             return Err("MINOBSERVE_LOGS or MINOBSERVE_SCRAPE has to be set".into());
         }

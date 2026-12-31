@@ -9,9 +9,10 @@ agent stops reading log files until there is space again, and then goes on where
 | Variable | Default | |
 |---|---|---|
 | `MINOBSERVE_URL` | | the server, such as `https://logs.example.com`, required |
-| `MINOBSERVE_USER`, `MINOBSERVE_PASSWORD` | | the login, required; with the login of a [cluster](../server#clusters), the server marks all as from there |
+| `MINOBSERVE_USER`, `MINOBSERVE_PASSWORD` | | the login, required without a certificate; with the login of a [cluster](../server#clusters), the server marks all as from there |
 | `MINOBSERVE_ORG` | `default` | |
 | `MINOBSERVE_CA_FILE` | public authorities | the certificates to trust instead, as PEM |
+| `MINOBSERVE_CERT_FILE`, `MINOBSERVE_KEY_FILE` | | the [certificate](#client-certificate) of the agent and its key, as PEM |
 | `MINOBSERVE_DATA_DIR` | `./data/`, in the image `/data` | the queue, which has to survive restarts |
 | `MINOBSERVE_MAX_DISK_MB` | 256 | how much can wait for the server, at least 16 |
 | `MINOBSERVE_LOGS` | | log files, such as `/var/log/*.log,/srv/*/logs/*.log` |
@@ -22,6 +23,17 @@ agent stops reading log files until there is space again, and then goes on where
 | `MINOBSERVE_LABELS` | | what all records and metrics get, such as `node=a,site=b` |
 
 `MINOBSERVE_LOGS` or `MINOBSERVE_SCRAPE` has to be set.
+
+## Client certificate
+
+With `MINOBSERVE_CERT_FILE` and `MINOBSERVE_KEY_FILE`, the agent shows this certificate to the server,
+or rather to a [gateway](../server#client-certificates) in front of it. It then needs no login. The
+targets of `MINOBSERVE_SCRAPE` do not get to see the certificate.
+
+A new certificate counts from the next batch on, without a restart, as does a new
+`MINOBSERVE_CA_FILE`. If the files are not valid, or the key does not belong to the certificate, the
+agent reports it and keeps the last valid ones. If the gateway refuses the certificate, all waits in
+the queue.
 
 ## Log files
 

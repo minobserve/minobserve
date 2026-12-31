@@ -96,6 +96,7 @@ sudo tests/failures.py target/x86_64-unknown-linux-musl/release # crashes, power
 tests/k3s.sh                                      # the same in Kubernetes, with its log rotation
 SERVER_BIN=... MINIO_BIN=... tests/s3/run.sh      # S3 with OpenBao, and outages of both
 SERVER_BIN=... MINIO_BIN=... python3 tests/s3/takeover.py # the log on S3, servers that come and go
+BIN=... python3 tests/gateway.py nginx             # client certificates, also with haproxy
 BIN=... MINIO_BIN=... python3 tests/cloudflare.py # the container for Cloudflare, with wrangler
 ```
 
