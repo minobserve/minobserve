@@ -377,3 +377,25 @@ fn a_full_disk_does_not_lower_the_limit() {
     assert_eq!(default_max_disk(dir.path(), 0).unwrap(), 800);
     assert!(default_max_disk(dir.path(), 10_000).unwrap() >= 8000);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_from_the_future_does_not_protect_old_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path());
+    config.max_age = Some(Duration::from_secs(3600));
+    let engine = Engine::open(config).await.unwrap();
+    let day = 86_400_000_000;
+    for (time, message) in [
+        (now() - day, "old"),
+        (now() + day, "future"),
+        (now(), "new"),
+    ] {
+        write(&engine, json!([{"_timestamp": time, "message": message}])).await;
+        engine.flush(&mut None).await.unwrap();
+    }
+    engine.tidy().await.unwrap();
+    let logs = engine.log_stream("o", "s").unwrap();
+    let search = Search::new(&logs, "", 0, now() + 2 * day);
+    let left = search.records(0, 10).await.unwrap();
+    assert!(left.iter().map(|r| &r["message"]).eq(["future", "new"]));
+}

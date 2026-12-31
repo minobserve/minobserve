@@ -52,6 +52,8 @@ pub struct Config {
     /// None for most of the space that is free at the first start.
     pub max_disk: Option<u64>,
     pub max_age: Option<Duration>,
+    /// How many bytes of records each cluster can write per day.
+    pub cluster_quota: Option<u64>,
     /// Where on S3 all records go, so that the local disk needs only the newest.
     pub remote: Option<Remote>,
     /// Whether a write waits for S3, so that the local disk need not last.
@@ -94,6 +96,7 @@ fn gateway(user: &str) -> Result<Option<Gateway>, String> {
 impl Config {
     pub fn from_env() -> Result<Self, String> {
         let required = |name: &str| var(name).ok_or(format!("{name} has to be set"));
+        let quota: u64 = number("MINOBSERVE_CLUSTER_MB_PER_DAY", 0)?;
         let days: u64 = number("MINOBSERVE_MAX_AGE_DAYS", 0)?;
         let remote = match var("MINOBSERVE_S3_URI") {
             Some(uri) => {
@@ -131,6 +134,7 @@ impl Config {
             memory_limit: (number::<u64>("MINOBSERVE_MEMORY_MB", 4)?.max(1) * MB) as usize,
             flush_interval: Duration::from_secs(number("MINOBSERVE_FLUSH_SECONDS", 600)?),
             max_disk: (max_disk > 0).then_some(max_disk * MB),
+            cluster_quota: (quota > 0).then_some(quota * MB),
             max_age: (days > 0).then_some(Duration::from_secs(days * 86_400)),
             remote,
             log_on_s3,
@@ -154,6 +158,7 @@ impl Config {
             flush_interval: Duration::from_secs(600),
             max_disk: None,
             max_age: None,
+            cluster_quota: None,
             remote: None,
             log_on_s3: false,
         }

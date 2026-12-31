@@ -26,6 +26,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Result, datatypes::Schema};
 
 use crate::{
+    engine::now,
     files::{BATCH_ROWS, Files},
     index::{self, Words},
     record::{Chunk, Fields, Kind, OVERFLOW, Reader, TEXT_FIELDS, TIME, to_batch},
@@ -234,6 +235,7 @@ impl Logs {
             start: rows.first().map_or(0, |(time, _)| *time),
             end: rows.last().map_or(0, |(time, _)| *time),
             raw: raw as u64,
+            saved: Some(now()),
             ..Info::default()
         };
         let batch = to_batch(rows, fields, None);

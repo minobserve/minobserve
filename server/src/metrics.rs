@@ -39,6 +39,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     clusters::CLUSTER,
+    engine::now,
     files::Files,
     record::{MAX_CHUNK, Refused, TIME},
     table::{Change, Info, Segment, Segments, Table, merged_info},
@@ -562,6 +563,7 @@ impl Metrics {
                 .max()
                 .unwrap_or(0),
             raw,
+            saved: Some(now()),
             ..Info::default()
         };
         let batches: Vec<_> = rows.chunks(ROWS).map(to_batch).collect();

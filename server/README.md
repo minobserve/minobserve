@@ -20,12 +20,27 @@ TLS: put it behind a proxy if others can reach the network.
 | `MINOBSERVE_ADDR`, `MINOBSERVE_PORT` | `0.0.0.0`, `5080` | |
 | `MINOBSERVE_DATA_DIR` | `./data/`, in the image `/data` | |
 | `MINOBSERVE_MAX_DISK_MB` | 80% of the free space at the start | the oldest records make room for new ones |
-| `MINOBSERVE_MAX_AGE_DAYS` | no limit | |
+| `MINOBSERVE_MAX_AGE_DAYS` | no limit | see [below](#what-gets-deleted) |
+| `MINOBSERVE_CLUSTER_MB_PER_DAY` | no limit | how much each cluster can write, see [below](#what-gets-deleted) |
 | `MINOBSERVE_MEMORY_MB` | 4 | records in memory before they go into a file; twice as many at most |
 | `MINOBSERVE_FLUSH_SECONDS` | 600 | seconds after which they go into a file in any case |
 | `MINOBSERVE_S3_URI` | | `s3://bucket/device`, see [below](#s3) |
 | `MINOBSERVE_S3_LOG` | 0 | 1 for a disk that does not last, see [below](#when-the-disk-does-not-last) |
 | `MINOBSERVE_SYNC_DELAY_MS` | 50, or 1000 with `MINOBSERVE_S3_LOG` | how long a write waits for others, to share one fsync or one write to S3 |
+
+### What gets deleted
+
+The server deletes whole segments. The age of one is that of its newest record, by the time of the
+record or, if that is in the future, by the time at which the server saved it. So a device with a wrong
+clock cannot make others lose their records. Since a segment can have records of different ages, some
+can stay for longer than `MINOBSERVE_MAX_AGE_DAYS`: up to this many days after the server got them, or
+got others that were merged with them.
+
+At the disk limit, the oldest records go first, whoever they are from. A cluster that writes very much
+then leaves less room for the others. `MINOBSERVE_CLUSTER_MB_PER_DAY` limits each cluster, counted before
+compression. Beyond the limit it gets status 429, and its agents keep the records and send them later.
+As a start, take the disk limit, times 10 for compression, divided by the number of clusters and of days
+that you want to keep. A restart of the server starts a new day.
 
 The default disk limit only ever grows, and is kept in the file `max_disk`. If something else fills
 the disk, the server refuses writes with status 503 until there is space again, and deletes nothing.

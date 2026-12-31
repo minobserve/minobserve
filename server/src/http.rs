@@ -49,6 +49,7 @@ use crate::{
     logins::{Attempts, Ended},
     metrics::{self, Labels, Metrics, Summary},
     promql::{self, Output, Series},
+    quotas::Quotas,
     record::{self, MAX_CHUNK, Refused, TIME},
     search::Search,
     serve::Peer,
@@ -79,6 +80,7 @@ struct App {
     clusters: Option<Arc<Clusters>>,
     attempts: Arc<Attempts>,
     ended: Arc<Ended>,
+    quotas: Option<Arc<Quotas>>,
     /// The KB that requests to write can still have in the memory.
     memory: Arc<Semaphore>,
     /// How many of them can be parsed at once.
@@ -136,6 +138,7 @@ fn app(engine: Arc<Engine>, config: Config) -> io::Result<App> {
         clusters: clusters.transpose()?.map(Arc::new),
         attempts: Arc::default(),
         ended: Arc::new(Ended::open(config.data_dir.join("ended_sessions"))?),
+        quotas: config.cluster_quota.map(|q| Arc::new(Quotas::new(q))),
         config: Arc::new(config),
         memory: Arc::new(Semaphore::new(WRITE_MEMORY >> 10)),
         parsers: Arc::new(Semaphore::new(PARSERS)),
@@ -450,6 +453,12 @@ impl From<Refused> for Failure {
     }
 }
 
+/// What is about to be written.
+struct Written {
+    bytes: usize,
+    _permit: OwnedSemaphorePermit,
+}
+
 impl App {
     fn reserve(&self, bytes: usize) -> Result<OwnedSemaphorePermit, Failure> {
         let size = (bytes >> 10) as u32 + 1;
@@ -488,9 +497,15 @@ impl App {
     /// memory of the result.
     async fn parse<T: Send + 'static>(
         &self,
+        login: &Login,
         body: Body,
         parse: impl FnOnce(Vec<u8>) -> Result<(T, usize), Refused> + Send + 'static,
-    ) -> Result<(T, OwnedSemaphorePermit), Failure> {
+    ) -> Result<(T, Written), Failure> {
+        let quota = self.quotas.as_ref().zip(login.cluster());
+        if quota.is_some_and(|(quotas, cluster)| quotas.is_used_up(cluster)) {
+            let message = "This cluster has written too much today. Send it again later";
+            return Err(Failure(StatusCode::TOO_MANY_REQUESTS, message.into()));
+        }
         let (body, permit) = self.read(body).await?;
         let parser = self.parsers.clone().acquire_owned().await;
         let parser = parser.expect("it is never closed");
@@ -503,7 +518,8 @@ impl App {
             .await
             .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let (value, bytes) = parsed?;
-        Ok((value, self.reserve(bytes)?))
+        let _permit = self.reserve(bytes)?;
+        Ok((value, Written { bytes, _permit }))
     }
 }
 
@@ -513,18 +529,19 @@ async fn write_logs(
     Path((org, stream)): Path<(String, String)>,
     body: Body,
 ) -> Reply {
+    let sender = login.clone();
     let parse = move |body: Vec<u8>| {
-        let (chunk, failed) = record::parse(&body, now(), login.cluster())?;
+        let (chunk, failed) = record::parse(&body, now(), sender.cluster())?;
         let bytes = chunk.bytes;
         Ok(((chunk, failed), bytes))
     };
-    let ((chunk, failed), _permit) = app.parse(body, parse).await?;
+    let ((chunk, failed), written) = app.parse(&login, body, parse).await?;
     let stream = clean_name(&stream);
     let count = chunk.rows.len();
     let status = json!([{ "name": stream, "successful": count, "failed": failed }]);
     if count > 0 {
         let data = Data::Logs { stream, chunk };
-        let _: Kept = write(&app, &org, data).await?;
+        let _: Kept = write(&app, &login, &org, data, written).await?;
     }
     Ok(Json(json!({ "code": 200, "status": status })))
 }
@@ -535,9 +552,10 @@ async fn write_metrics(
     Path(org): Path<String>,
     body: Body,
 ) -> Result<StatusCode, Failure> {
+    let sender = login.clone();
     let parse = move |body: Vec<u8>| {
         // the log keeps the body, so that a restart finds the name of the cluster too
-        let body = match login.cluster() {
+        let body = match sender.cluster() {
             Some(cluster) => metrics::set_cluster(&body, cluster)?,
             None => body,
         };
@@ -545,15 +563,26 @@ async fn write_metrics(
         let bytes = chunk.bytes;
         Ok(((chunk, body), bytes))
     };
-    let ((chunk, body), _permit) = app.parse(body, parse).await?;
-    let _: Kept = write(&app, &org, Data::Metrics { chunk, body }).await?;
+    let ((chunk, body), written) = app.parse(&login, body, parse).await?;
+    let data = Data::Metrics { chunk, body };
+    let _: Kept = write(&app, &login, &org, data, written).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// The status tells clients to send the data again.
-async fn write(app: &App, org: &str, data: Data) -> Result<Kept, Failure> {
+async fn write(
+    app: &App,
+    login: &Login,
+    org: &str,
+    data: Data,
+    written: Written,
+) -> Result<Kept, Failure> {
     let result = app.engine.write(clean_name(org), data).await;
-    result.map_err(|message| Failure(StatusCode::SERVICE_UNAVAILABLE, message))
+    let kept = result.map_err(|e| Failure(StatusCode::SERVICE_UNAVAILABLE, e))?;
+    if let Some((quotas, cluster)) = app.quotas.as_ref().zip(login.cluster()) {
+        quotas.add(cluster, written.bytes);
+    }
+    Ok(kept)
 }
 
 #[derive(Deserialize)]
@@ -1097,6 +1126,31 @@ mod tests {
                 .header(header::AUTHORIZATION, login)
                 .header("x-real-ip", "10.0.0.1");
             assert_eq!(send(&app, request, "{}").await.status(), expected);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cluster_can_use_up_only_its_own_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::for_test(dir.path());
+        std::fs::write(dir.path().join("clusters"), "berlin:b\nparis:p\n").unwrap();
+        config.clusters_file = Some(dir.path().join("clusters"));
+        config.cluster_quota = Some(1000);
+        let engine = Engine::open(config.clone()).await.unwrap();
+        let app = app(engine, config).unwrap();
+        let write = async |login: &str, body: &str| {
+            let login = format!("Basic {}", BASE64_STANDARD.encode(login));
+            let request = axum::http::Request::post("/api/o/s/_json");
+            let request = request.header(header::AUTHORIZATION, login);
+            send(&app, request, body).await.status()
+        };
+        let long = format!(r#"{{"message":"{}"}}"#, "x".repeat(2000));
+        assert_eq!(write("berlin:b", "{").await, StatusCode::BAD_REQUEST);
+        assert_eq!(write("berlin:b", &long).await, StatusCode::OK);
+        let used_up = StatusCode::TOO_MANY_REQUESTS;
+        assert_eq!(write("berlin:b", "{}").await, used_up);
+        for login in ["paris:p", "u:p", "u:p"] {
+            assert_eq!(write(login, &long).await, StatusCode::OK);
         }
     }
 
