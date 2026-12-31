@@ -73,7 +73,8 @@ The first three are about the code that runs. The last two are about models of t
 network, lost, late and repeated messages, and the logs.
 
 Types carry two results into the code that is not proven. The queue gives up a batch only for a
-`Receipt`, which needs a reply of the server. The server can only send a success with a `Durable`,
+`Receipt`, which needs a reply of the server or, for records that the server refuses for good, a synced
+copy in another directory. The server can only send a success with a `Durable`,
 which only a synced write to the log creates, or with a `Saved`, which needs a write to S3 and a check
 after it.
 
@@ -98,6 +99,8 @@ after it.
 - **Lines written between the copy and the truncation** of a log rotation with `copytruncate`.
 - **Metrics while the agent is not running**, since a scrape only sees the present. While the disk
   or the queue is full, the agent keeps 4 MB of compressed metrics in its memory.
+- **Records that the server refuses for good**, if there are too many of them. The agent
+  [puts them aside](agent#log-files), and deletes the oldest at a limit.
 - **Old records at the disk limit of the server**, by design, unless it has S3.
 
 ## Test

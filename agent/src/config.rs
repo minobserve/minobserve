@@ -107,3 +107,25 @@ impl Config {
         Ok(config)
     }
 }
+
+#[cfg(test)]
+impl Config {
+    pub fn for_test(url: String) -> Self {
+        Self {
+            url,
+            login: None,
+            ca_file: None,
+            client_cert: None,
+            data_dir: PathBuf::new(),
+            max_disk: 16 << 20,
+            logs: vec![],
+            journal: None,
+            stream: "logs".into(),
+            interval: Duration::ZERO,
+            scrape: vec![],
+            system: None,
+            scrape_interval: Duration::ZERO,
+            labels: BTreeMap::new(),
+        }
+    }
+}

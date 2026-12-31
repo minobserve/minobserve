@@ -1,0 +1,380 @@
+//! Brings batches to the server. What the server will never take is put aside, so that everything
+//! after it can go on.
+
+use std::{
+    fs::{self, File},
+    io::{self, Write},
+    path::PathBuf,
+    time::SystemTime,
+};
+
+use crate::{
+    buffer::{Header, Kind},
+    http::{Client, Failure},
+};
+
+/// How often a batch is split to find the records that the server refuses. This is enough for
+/// two of them, and keeps a server that refuses all of them from getting many requests.
+const MAX_SEARCHES: usize = 64;
+
+/// A directory with what the server has refused.
+pub struct Refused {
+    dir: PathBuf,
+    max_size: u64,
+}
+
+impl Refused {
+    pub fn new(dir: PathBuf, max_size: u64) -> Self {
+        Self { dir, max_size }
+    }
+
+    /// Those that are there, the oldest first.
+    fn files(&self) -> io::Result<Vec<(SystemTime, u64, PathBuf)>> {
+        let mut files = vec![];
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            files.push((metadata.modified()?, metadata.len(), entry.path()));
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    fn delete(&self, path: &PathBuf) -> io::Result<()> {
+        eprintln!("{} is lost, to make room for newer ones", path.display());
+        fs::remove_file(path)
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        let new = self.dir.join("new");
+        let mut file = File::create(&new)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&new, self.dir.join(name))?;
+        File::open(&self.dir)?.sync_all()
+    }
+
+    /// Returns once the body is safe on the disk. The same body again changes nothing.
+    fn keep(&self, kind: Kind, body: &[u8], reason: &str) -> io::Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        let (bytes, end) = match kind {
+            Kind::Logs => (zstd::decode_all(body)?, "json"),
+            // can be sent again as it is
+            Kind::Metrics => (body.to_vec(), "snappy"),
+        };
+        let name = format!("{:08x}-{}.{end}", crc32fast::hash(&bytes), bytes.len());
+        let path = self.dir.join(&name);
+        if path.exists() {
+            return Ok(());
+        }
+        let mut files = self.files()?;
+        let mut size: u64 = files.iter().map(|(_, size, _)| size).sum();
+        while size + bytes.len() as u64 > self.max_size && !files.is_empty() {
+            let (_, freed, oldest) = files.remove(0);
+            self.delete(&oldest)?;
+            size -= freed;
+        }
+        while let Err(error) = self.write(&name, &bytes) {
+            // the queue gets smaller only after this, so a full disk must not stop it
+            if error.kind() != io::ErrorKind::StorageFull || files.is_empty() {
+                return Err(error);
+            }
+            self.delete(&files.remove(0).2)?;
+        }
+        eprintln!(
+            "The server refuses what is now in {}: {reason}",
+            path.display()
+        );
+        Ok(())
+    }
+}
+
+/// Splits a body into two with about half of the records each, or returns nothing for one record.
+fn split(kind: Kind, body: &[u8]) -> io::Result<Option<[Vec<u8>; 2]>> {
+    match kind {
+        Kind::Logs => {
+            let bytes = zstd::decode_all(body)?;
+            let Some(cut) = middle_of_lines(&bytes) else {
+                return Ok(None);
+            };
+            let (first, second) = bytes.split_at(cut);
+            Ok(Some([
+                zstd::encode_all(first, 1)?,
+                zstd::encode_all(second, 1)?,
+            ]))
+        }
+        Kind::Metrics => {
+            let bytes = snap::raw::Decoder::new().decompress_vec(body)?;
+            let Some(cut) = middle_of_series(&bytes) else {
+                return Ok(None);
+            };
+            let (first, second) = bytes.split_at(cut);
+            let compress = |bytes: &[u8]| snap::raw::Encoder::new().compress_vec(bytes);
+            Ok(Some([compress(first)?, compress(second)?]))
+        }
+    }
+}
+
+fn middle_of_lines(bytes: &[u8]) -> Option<usize> {
+    let (first, second) = bytes.split_at(bytes.len() / 2);
+    let is_end = |byte: &u8| *byte == b'\n';
+    let before = first.iter().rposition(is_end);
+    let after = || second.iter().position(is_end).map(|at| first.len() + at);
+    let cut = before.or_else(after)? + 1;
+    (cut < bytes.len()).then_some(cut)
+}
+
+/// The agent only makes requests of series, each with a tag, its length and its bytes.
+fn middle_of_series(bytes: &[u8]) -> Option<usize> {
+    let (mut at, mut cut) = (0, None);
+    while at < bytes.len() {
+        if at > 0 && (cut.is_none() || at <= bytes.len() / 2) {
+            cut = Some(at);
+        }
+        let (mut length, mut shift) = (0, 0);
+        loop {
+            at += 1;
+            let byte = *bytes.get(at)?;
+            length |= usize::from(byte & 0x7f).checked_shl(shift)?;
+            shift += 7;
+            if byte < 0x80 {
+                break;
+            }
+        }
+        at = at.checked_add(1 + length)?;
+    }
+    cut
+}
+
+pub struct Delivery<'a> {
+    pub client: &'a Client,
+    pub refused: &'a Refused,
+}
+
+impl Delivery<'_> {
+    /// Returns without an error only if all records are at the server or have been put aside.
+    /// After an error, all of them have to be sent again.
+    pub fn send(&self, payload: &[u8]) -> Result<(), String> {
+        let (header, body) = Header::parse(payload).ok_or("The payload has no header")?;
+        self.send_parts(header.kind, body, &mut 0)
+    }
+
+    fn send_parts(&self, kind: Kind, body: &[u8], searches: &mut usize) -> Result<(), String> {
+        let (message, can_split, by_server) = match self.client.send(kind, body) {
+            Ok(()) => return Ok(()),
+            Err(Failure::Later(message)) => return Err(message),
+            Err(Failure::TooLarge { message, by_server }) => (message, true, by_server),
+            Err(Failure::Invalid(message)) => {
+                *searches += 1;
+                (message, *searches <= MAX_SEARCHES, true)
+            }
+        };
+        let failed = |e: io::Error| format!("{message} (and then: {e})");
+        if can_split && let Some(parts) = split(kind, body).map_err(failed)? {
+            let mut parts = parts.iter();
+            return parts.try_for_each(|part| self.send_parts(kind, part, searches));
+        }
+        if !by_server {
+            return Err(format!("Not even one record can pass: {message}"));
+        }
+        self.refused.keep(kind, body, &message).map_err(failed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{BufRead, BufReader, Read},
+        net::TcpListener,
+        path::Path,
+        sync::{Arc, Mutex},
+        thread,
+    };
+
+    use super::*;
+    use crate::{config::Config, metrics::Requests, records::Labels};
+
+    type Received = Arc<Mutex<Vec<Vec<u8>>>>;
+
+    /// A server that replies with what `check` returns, and keeps what it replied 200 to.
+    fn serve(check: impl Fn(&[u8]) -> (u16, String) + Send + 'static) -> (Client, Received) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = Config::for_test(format!("http://{}", listener.local_addr().unwrap()));
+        let received = Received::default();
+        let saved = received.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = BufReader::new(stream.unwrap());
+                let (mut line, mut length) = (String::new(), 0);
+                while stream.read_line(&mut line).unwrap() > 2 {
+                    let lower = line.to_lowercase();
+                    let value = lower.strip_prefix("content-length:");
+                    length = value.map_or(length, |value| value.trim().parse().unwrap());
+                    line.clear();
+                }
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).unwrap();
+                let body = zstd::decode_all(&*body)
+                    .or_else(|_| {
+                        Ok::<_, io::Error>(snap::raw::Decoder::new().decompress_vec(&body)?)
+                    })
+                    .unwrap();
+                let (status, reply) = check(&body);
+                if status < 300 {
+                    saved.lock().unwrap().push(body);
+                }
+                let length = reply.len();
+                let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {length}\r\n");
+                let stream = stream.get_mut();
+                write!(stream, "{head}Connection: close\r\n\r\n{reply}").unwrap();
+            }
+        });
+        (Client::new(&config).unwrap(), received)
+    }
+
+    fn reply(status: u16) -> (u16, String) {
+        (status, format!(r#"{{"code":{status}}}"#))
+    }
+
+    fn payload(kind: Kind, body: &[u8]) -> Vec<u8> {
+        let header = Header {
+            kind,
+            positions: vec![],
+            cursor: None,
+        };
+        let mut payload = serde_json::to_vec(&header).unwrap();
+        payload.push(b'\n');
+        payload.extend_from_slice(body);
+        payload
+    }
+
+    fn logs(lines: &[String]) -> Vec<u8> {
+        payload(
+            Kind::Logs,
+            &zstd::encode_all(lines.concat().as_bytes(), 1).unwrap(),
+        )
+    }
+
+    fn lines(count: usize) -> Vec<String> {
+        (0..count).map(|n| format!("{{\"n\":{n}}}\n")).collect()
+    }
+
+    fn texts(dir: &Path) -> Vec<String> {
+        let files = fs::read_dir(dir).unwrap();
+        let mut texts: Vec<_> = files
+            .map(|file| fs::read_to_string(file.unwrap().path()).unwrap())
+            .collect();
+        texts.sort();
+        texts
+    }
+
+    #[test]
+    fn only_refused_records_are_put_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let refused = Refused::new(dir.path().join("refused"), 1 << 20);
+        let bad = "{\"n\":77}\n";
+        let (client, received) = serve(move |body| {
+            let has_bad = String::from_utf8_lossy(body).contains(bad);
+            reply(if has_bad { 400 } else { 200 })
+        });
+        let delivery = Delivery {
+            client: &client,
+            refused: &refused,
+        };
+        let mut all = lines(1000);
+        // the second time is like after an error, and must not add anything
+        for _ in 0..2 {
+            received.lock().unwrap().clear();
+            delivery.send(&logs(&all)).unwrap();
+            assert_eq!(texts(&refused.dir), [bad]);
+        }
+        all.remove(77);
+        let received = received.lock().unwrap().concat();
+        assert_eq!(String::from_utf8(received).unwrap(), all.concat());
+    }
+
+    #[test]
+    fn a_server_that_refuses_all_gets_few_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let refused = Refused::new(dir.path().join("refused"), 1 << 20);
+        let count = Arc::new(Mutex::new(0));
+        let counter = count.clone();
+        let (client, _) = serve(move |_| {
+            *counter.lock().unwrap() += 1;
+            reply(400)
+        });
+        let delivery = Delivery {
+            client: &client,
+            refused: &refused,
+        };
+        delivery.send(&logs(&lines(1000))).unwrap();
+        assert!(*count.lock().unwrap() <= 2 * MAX_SEARCHES + 1);
+        let mut kept: Vec<String> = texts(&refused.dir)
+            .concat()
+            .split_inclusive('\n')
+            .map(String::from)
+            .collect();
+        let mut all = lines(1000);
+        kept.sort();
+        all.sort();
+        assert_eq!(kept, all);
+    }
+
+    #[test]
+    fn large_batches_are_split() {
+        let dir = tempfile::tempdir().unwrap();
+        let refused = Refused::new(dir.path().join("refused"), 1 << 20);
+        for by_server in [true, false] {
+            let (client, received) = serve(move |body| match body.len() > 500 {
+                true if by_server => reply(413),
+                true => (413, "<html>too large</html>".into()),
+                false if body[0] == b'{' => reply(200),
+                false => (204, String::new()),
+            });
+            let delivery = Delivery {
+                client: &client,
+                refused: &refused,
+            };
+            delivery.send(&logs(&lines(1000))).unwrap();
+            let received_logs = std::mem::take(&mut *received.lock().unwrap());
+            assert_eq!(received_logs.concat(), lines(1000).concat().as_bytes());
+
+            let mut requests = Requests::default();
+            let text: String = (0..300).map(|n| format!("m{n} {n}\n")).collect();
+            requests.add(Some(&text), &Labels::new(), 1);
+            let body = &requests.bodies()[0];
+            delivery.send(&payload(Kind::Metrics, body)).unwrap();
+            let whole = snap::raw::Decoder::new().decompress_vec(body).unwrap();
+            assert_eq!(received.lock().unwrap().concat(), whole);
+            assert!(!refused.dir.exists());
+
+            // only the server knows that a record is too large for it
+            let long = format!("{{\"m\":\"{}\"}}\n", "x".repeat(600));
+            let result = delivery.send(&logs(std::slice::from_ref(&long)));
+            assert_eq!(result.is_ok(), by_server);
+            if by_server {
+                assert_eq!(texts(&refused.dir), [long]);
+                fs::remove_dir_all(&refused.dir).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_put_aside_has_a_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let refused = Refused::new(dir.path().join("refused"), 100);
+        let keep = |text: &str| {
+            let body = zstd::encode_all(text.as_bytes(), 1).unwrap();
+            refused.keep(Kind::Logs, &body, "").unwrap();
+            // the order of files is that of their times
+            thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let texts_of = |names: &[&str]| names.iter().map(|n| n.repeat(40)).collect::<Vec<_>>();
+        ["a", "b", "c"]
+            .iter()
+            .for_each(|text| keep(&text.repeat(40)));
+        assert_eq!(texts(&refused.dir), texts_of(&["b", "c"]));
+        keep(&"d".repeat(1000));
+        assert_eq!(texts(&refused.dir), ["d".repeat(1000)]);
+    }
+}
