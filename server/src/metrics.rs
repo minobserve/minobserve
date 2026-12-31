@@ -35,6 +35,7 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    clusters::CLUSTER,
     files::Files,
     record::TIME,
     table::{Change, Info, Segment, Segments, Table, merged_info},
@@ -111,8 +112,7 @@ pub struct Chunk {
     descriptions: Vec<(String, Description)>,
 }
 
-/// Reads the body of a remote write request.
-pub fn parse(body: &[u8]) -> std::result::Result<Chunk, String> {
+fn decode(body: &[u8]) -> std::result::Result<proto::WriteRequest, String> {
     let size = snap::raw::decompress_len(body).map_err(|e| e.to_string())?;
     if size > 256 << 20 {
         return Err("The request is too large".to_string());
@@ -120,8 +120,37 @@ pub fn parse(body: &[u8]) -> std::result::Result<Chunk, String> {
     let bytes = snap::raw::Decoder::new()
         .decompress_vec(body)
         .map_err(|e| format!("The body is not compressed with snappy: {e}"))?;
-    let request = proto::WriteRequest::decode(&*bytes)
-        .map_err(|e| format!("The body is no remote write request: {e}"))?;
+    proto::WriteRequest::decode(&*bytes)
+        .map_err(|e| format!("The body is no remote write request: {e}"))
+}
+
+/// Marks the series of a remote write request as those of a cluster. What a series had there gets
+/// another name, as Prometheus does it.
+pub fn set_cluster(body: &[u8], cluster: &str) -> std::result::Result<Vec<u8>, String> {
+    let mut request = decode(body)?;
+    for series in &mut request.timeseries {
+        let has = |labels: &[proto::Label], name: &str| labels.iter().any(|l| l.name == name);
+        let mut other = format!("exported_{CLUSTER}");
+        while has(&series.labels, &other) {
+            other.insert_str(0, "exported_");
+        }
+        let own = series.labels.iter_mut().filter(|l| l.name == CLUSTER);
+        own.for_each(|label| label.name.clone_from(&other));
+        series.labels.push(proto::Label {
+            name: CLUSTER.to_string(),
+            value: cluster.to_string(),
+        });
+        // the protocol wants them sorted
+        series.labels.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    snap::raw::Encoder::new()
+        .compress_vec(&request.encode_to_vec())
+        .map_err(|e| e.to_string())
+}
+
+/// Reads the body of a remote write request.
+pub fn parse(body: &[u8]) -> std::result::Result<Chunk, String> {
+    let request = decode(body)?;
     let mut chunk = Chunk::default();
     for series in request.timeseries {
         let labels = series.labels.into_iter();

@@ -1,0 +1,175 @@
+// Copyright 2026 OpenObserve Inc.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+//! The logins with which other clusters can write, but not read. All that they write gets the name
+//! of its cluster from here, so that no cluster can pass for another.
+
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
+    time::SystemTime,
+};
+
+use serde_json::{Map, Value};
+
+/// The field of a log record and the label of a metric with the name of the cluster.
+pub const CLUSTER: &str = "cluster";
+
+/// What changes with the file.
+type Version = Option<(SystemTime, u64, u64)>;
+
+struct List {
+    version: Version,
+    passwords: BTreeMap<String, String>,
+}
+
+pub struct Clusters {
+    path: PathBuf,
+    /// The login that can do everything, whose name no cluster can have.
+    user: String,
+    list: Mutex<List>,
+}
+
+fn version(path: &Path) -> Version {
+    let metadata = fs::metadata(path).ok()?;
+    Some((metadata.modified().ok()?, metadata.len(), metadata.ino()))
+}
+
+/// Reads one `name:password` per line. Mistakes are reported by line, since the text is secret.
+fn parse(text: &str, user: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut passwords = BTreeMap::new();
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let problem = |text| format!("line {}: {text}", index + 1);
+        let (name, password) = line
+            .split_once(':')
+            .filter(|(_, password)| !password.is_empty())
+            .ok_or_else(|| problem("it has to be like name:password"))?;
+        let is_valid = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+        if name.is_empty() || !name.chars().all(is_valid) {
+            return Err(problem("a name has letters, digits and -_. only"));
+        }
+        if name == user {
+            return Err(problem("this is the name of the main login"));
+        }
+        let known = passwords.insert(name.to_string(), password.to_string());
+        if known.is_some() {
+            return Err(problem("this cluster is there twice"));
+        }
+    }
+    Ok(passwords)
+}
+
+fn read(path: &Path, user: &str) -> Result<BTreeMap<String, String>, String> {
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    parse(&text, user)
+}
+
+impl Clusters {
+    pub fn open(path: PathBuf, user: &str) -> io::Result<Self> {
+        let version = version(&path);
+        let passwords = read(&path, user)
+            .map_err(|e| io::Error::other(format!("{} is not valid: {e}", path.display())))?;
+        Ok(Self {
+            path,
+            user: user.to_string(),
+            list: Mutex::new(List { version, passwords }),
+        })
+    }
+
+    /// The list as the file has it now. While the file is not valid, the last valid list counts.
+    fn list(&self) -> MutexGuard<'_, List> {
+        let mut list = self
+            .list
+            .lock()
+            .expect("no thread panics while it has this");
+        let version = version(&self.path);
+        if version != list.version {
+            list.version = version;
+            match read(&self.path, &self.user) {
+                Ok(passwords) => {
+                    println!("{} clusters can write now", passwords.len());
+                    list.passwords = passwords;
+                }
+                Err(error) => eprintln!("The list of clusters stays as it was: {error}"),
+            }
+        }
+        list
+    }
+
+    pub fn password(&self, name: &str) -> Option<String> {
+        self.list().passwords.get(name).cloned()
+    }
+}
+
+/// Sets the cluster of a log record. What the record had there gets another name.
+pub fn set_field(record: &mut Map<String, Value>, cluster: &str) {
+    if let Some(own) = record.insert(CLUSTER.to_string(), cluster.into()) {
+        let mut name = format!("{CLUSTER}_");
+        while record.contains_key(&name) {
+            name.push('_');
+        }
+        record.insert(name, own);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn follows_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clusters");
+        fs::write(&path, "# all\n\nberlin-3:a:b\n").unwrap();
+        let clusters = Clusters::open(path.clone(), "admin").unwrap();
+        assert_eq!(clusters.password("berlin-3").as_deref(), Some("a:b"));
+        fs::write(&path, "paris:secret\nberlin-3:new\n").unwrap();
+        assert_eq!(clusters.password("berlin-3").as_deref(), Some("new"));
+        fs::write(&path, "paris:secret\nbroken\n").unwrap();
+        assert_eq!(clusters.password("berlin-3").as_deref(), Some("new"));
+        fs::write(&path, "paris:secret\n").unwrap();
+        assert!(clusters.password("berlin-3").is_none() && clusters.password("paris").is_some());
+    }
+
+    #[test]
+    fn mistakes_do_not_show_the_password() {
+        for text in ["a:pw\na:pw", "admin:pw", "a b:pw", ":pw", "pw", "a:"] {
+            let error = parse(text, "admin").unwrap_err();
+            assert!(
+                error.starts_with("line ") && !error.contains("pw"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_cannot_choose_its_cluster() {
+        let Value::Object(mut record) = json!({ "cluster": 7, "cluster_": "x" }) else {
+            unreachable!()
+        };
+        set_field(&mut record, "berlin");
+        let expected = json!({ "cluster": "berlin", "cluster_": "x", "cluster__": 7 });
+        assert_eq!(Value::Object(record), expected);
+    }
+}

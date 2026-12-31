@@ -17,11 +17,12 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io,
     sync::Arc,
 };
 
 use axum::{
-    Form, Json, Router,
+    Extension, Form, Json, Router,
     body::{Body, Bytes},
     extract::{DefaultBodyLimit, Path, Query, RawQuery, Request, State},
     http::{HeaderMap, StatusCode, Uri, header},
@@ -39,6 +40,7 @@ use sha2::Sha256;
 use tower_http::decompression::RequestDecompressionLayer;
 
 use crate::{
+    clusters::Clusters,
     config::Config,
     engine::{Data, Engine, clean_name, now},
     metrics::{self, Labels, Metrics, Summary},
@@ -62,6 +64,24 @@ struct Assets;
 struct App {
     engine: Arc<Engine>,
     config: Arc<Config>,
+    clusters: Option<Arc<Clusters>>,
+}
+
+/// Who sends a request.
+#[derive(Clone, Debug, PartialEq)]
+enum Login {
+    Main,
+    /// Can only write, and only as this cluster.
+    Cluster(String),
+}
+
+impl Login {
+    fn cluster(&self) -> Option<&str> {
+        match self {
+            Self::Main => None,
+            Self::Cluster(name) => Some(name),
+        }
+    }
 }
 
 struct Failure(StatusCode, String);
@@ -85,9 +105,12 @@ fn bad_request(message: impl Into<String>) -> Failure {
 
 type Reply = Result<Json<Value>, Failure>;
 
-pub fn router(engine: Arc<Engine>, config: Config) -> Router {
+pub fn router(engine: Arc<Engine>, config: Config) -> io::Result<Router> {
+    let clusters = config.clusters_file.clone();
+    let clusters = clusters.map(|path| Clusters::open(path, &config.user));
     let app = App {
         engine,
+        clusters: clusters.transpose()?.map(Arc::new),
         config: Arc::new(config),
     };
     let prometheus = Router::new()
@@ -97,19 +120,22 @@ pub fn router(engine: Arc<Engine>, config: Config) -> Router {
         .route("/label/{name}/values", get(label_values))
         .route("/series", get(series))
         .route("/metadata", get(metadata));
-    let api = Router::new()
+    let read = Router::new()
         .route("/organizations", get(organizations))
         .route("/{org}/streams", get(streams))
         .route("/{org}/_query", post(search))
+        .nest("/{org}/prometheus/api/v1", prometheus)
+        .layer(RequestDecompressionLayer::new())
+        .layer(middleware::from_fn_with_state(app.clone(), main_only));
+    let write = Router::new()
         .route("/{org}/{stream}/_json", post(write_logs))
         .route("/{org}/{stream}/_multi", post(write_logs))
-        .nest("/{org}/prometheus/api/v1", prometheus)
         .layer(RequestDecompressionLayer::new())
         // not below the layer above, which refuses the snappy that remote write announces
         .route("/{org}/prometheus/api/v1/write", post(write_metrics))
-        .layer(DefaultBodyLimit::max(MAX_BODY))
-        .layer(middleware::from_fn_with_state(app.clone(), require_login));
-    Router::new()
+        .layer(middleware::from_fn_with_state(app.clone(), main_or_cluster));
+    let api = read.merge(write).layer(DefaultBodyLimit::max(MAX_BODY));
+    let router = Router::new()
         .nest("/api", api)
         .route("/auth/login", post(log_in))
         .route("/config/logout", get(log_out))
@@ -120,7 +146,8 @@ pub fn router(engine: Arc<Engine>, config: Config) -> Router {
         .route("/", get(|| async { Redirect::temporary("web/") }))
         .route("/web", get(|| async { Redirect::temporary("web/") }))
         .fallback(get(asset))
-        .with_state(app)
+        .with_state(app);
+    Ok(router)
 }
 
 impl App {
@@ -132,10 +159,23 @@ impl App {
     }
 
     /// Compares in a time that does not depend on where they differ.
-    fn is_login(&self, user: &str, password: &str) -> bool {
-        let given = self.signature(&format!("{user}\0{password}"));
-        let right = self.signature(&format!("{}\0{}", self.config.user, self.config.password));
-        given.verify(&right.finalize().into_bytes()).is_ok()
+    fn is_same(&self, given: &str, right: &str) -> bool {
+        let right = self.signature(right).finalize().into_bytes();
+        self.signature(given).verify(&right).is_ok()
+    }
+
+    fn is_main(&self, user: &str, password: &str) -> bool {
+        let right = format!("{}\0{}", self.config.user, self.config.password);
+        self.is_same(&format!("{user}\0{password}"), &right)
+    }
+
+    fn login(&self, user: &str, password: &str) -> Option<Login> {
+        if self.is_main(user, password) {
+            return Some(Login::Main);
+        }
+        let right = self.clusters.as_ref()?.password(user)?;
+        self.is_same(password, &right)
+            .then(|| Login::Cluster(user.to_string()))
     }
 
     fn session(&self) -> String {
@@ -154,39 +194,56 @@ impl App {
         is_signed && end.parse().is_ok_and(|end: i64| end > now() / SECOND)
     }
 
-    fn is_logged_in(&self, headers: &HeaderMap) -> bool {
+    fn find_login(&self, headers: &HeaderMap) -> Option<Login> {
         let text = |name| headers.get(name).and_then(|value| value.to_str().ok());
         if let Some(basic) = text(header::AUTHORIZATION).and_then(|t| t.strip_prefix("Basic ")) {
             let decoded = BASE64_STANDARD.decode(basic).unwrap_or_default();
             let decoded = String::from_utf8(decoded).unwrap_or_default();
-            let login = decoded.split_once(':');
-            return login.is_some_and(|(user, password)| self.is_login(user, password));
+            let (user, password) = decoded.split_once(':')?;
+            return self.login(user, password);
         }
         let mut cookies = text(header::COOKIE).unwrap_or_default().split("; ");
-        cookies.any(|cookie| {
+        let is_session = cookies.any(|cookie| {
             let value = cookie
                 .strip_prefix(COOKIE)
                 .and_then(|rest| rest.strip_prefix('='));
             value.is_some_and(|value| self.is_session(value))
-        })
+        });
+        is_session.then_some(Login::Main)
     }
 }
 
-async fn require_login(State(app): State<App>, request: Request, next: Next) -> Response {
-    match app.is_logged_in(request.headers()) {
-        true => next.run(request).await,
-        false => Failure(StatusCode::UNAUTHORIZED, "Please log in".into()).into_response(),
+async fn main_only(State(app): State<App>, request: Request, next: Next) -> Response {
+    match app.find_login(request.headers()) {
+        Some(Login::Main) => next.run(request).await,
+        Some(Login::Cluster(_)) => {
+            let message = "The login of a cluster can only write".to_string();
+            Failure(StatusCode::FORBIDDEN, message).into_response()
+        }
+        None => please_log_in(),
     }
+}
+
+async fn main_or_cluster(State(app): State<App>, mut request: Request, next: Next) -> Response {
+    let Some(login) = app.find_login(request.headers()) else {
+        return please_log_in();
+    };
+    request.extensions_mut().insert(login);
+    next.run(request).await
+}
+
+fn please_log_in() -> Response {
+    Failure(StatusCode::UNAUTHORIZED, "Please log in".into()).into_response()
 }
 
 #[derive(Deserialize)]
-struct Login {
+struct LoginForm {
     name: String,
     password: String,
 }
 
-async fn log_in(State(app): State<App>, Json(login): Json<Login>) -> Response {
-    if !app.is_login(&login.name, &login.password) {
+async fn log_in(State(app): State<App>, Json(login): Json<LoginForm>) -> Response {
+    if !app.is_main(&login.name, &login.password) {
         let message = "The name or password is wrong".to_string();
         return Failure(StatusCode::UNAUTHORIZED, message).into_response();
     }
@@ -247,10 +304,11 @@ async fn organizations(State(app): State<App>) -> Json<Value> {
 
 async fn write_logs(
     State(app): State<App>,
+    Extension(login): Extension<Login>,
     Path((org, stream)): Path<(String, String)>,
     body: Bytes,
 ) -> Reply {
-    let (chunk, failed) = record::parse(&body, now()).map_err(bad_request)?;
+    let (chunk, failed) = record::parse(&body, now(), login.cluster()).map_err(bad_request)?;
     drop(body);
     let stream = clean_name(&stream);
     let count = chunk.rows.len();
@@ -264,11 +322,16 @@ async fn write_logs(
 
 async fn write_metrics(
     State(app): State<App>,
+    Extension(login): Extension<Login>,
     Path(org): Path<String>,
     body: Bytes,
 ) -> Result<StatusCode, Failure> {
+    // the log keeps the body, so that a restart finds the name of the cluster too
+    let body = match login.cluster() {
+        Some(cluster) => metrics::set_cluster(&body, cluster).map_err(bad_request)?,
+        None => body.to_vec(),
+    };
     let chunk = metrics::parse(&body).map_err(bad_request)?;
-    let body = body.to_vec();
     let _: Durable = write(&app, &org, Data::Metrics { chunk, body }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -646,7 +709,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = Config::for_test(dir.path());
         let engine = Engine::open(config.clone()).await.unwrap();
-        let router = router(engine.clone(), config);
+        let router = router(engine.clone(), config).unwrap();
         let send = async |uri: &str, encoding: Option<&str>, body: Vec<u8>| {
             let mut request = axum::http::Request::post(uri).header(
                 header::AUTHORIZATION,
@@ -675,5 +738,72 @@ mod tests {
         let logs = engine.log_stream("o", "s").unwrap();
         let records = Search::new(&logs, "", 0, i64::MAX).records(0, 10).await;
         assert_eq!(records.unwrap().len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cluster_can_only_write_as_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("clusters");
+        std::fs::write(&list, "berlin:b\nparis:p\n").unwrap();
+        let mut config = Config::for_test(dir.path());
+        config.clusters_file = Some(list);
+        let engine = Engine::open(config.clone()).await.unwrap();
+        let router = router(engine.clone(), config).unwrap();
+        let send = async |method: &str, uri: &str, login: &str, body: Vec<u8>| {
+            let login = format!("Basic {}", BASE64_STANDARD.encode(login));
+            let request = axum::http::Request::builder().method(method).uri(uri);
+            let request = request
+                .header(header::AUTHORIZATION, login)
+                .header(header::CONTENT_TYPE, "application/json");
+            let request = request.body(Body::from(body)).unwrap();
+            router.clone().oneshot(request).await.unwrap().status()
+        };
+        let logs = br#"[{"n":1,"Cluster":"paris"},{"n":2}]"#.to_vec();
+        let uri = "/api/o/s/_json";
+        assert_eq!(
+            send("POST", uri, "berlin:b", logs.clone()).await,
+            StatusCode::OK
+        );
+        for login in ["berlin:p", "rome:", "berlin:", "berlin", "u:b"] {
+            let status = send("POST", uri, login, logs.clone()).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{login}");
+        }
+        let stream = engine.log_stream("o", "s").unwrap();
+        for (text, expected) in [
+            ("cluster=berlin", 2),
+            ("cluster=paris", 0),
+            ("cluster_=paris", 1),
+        ] {
+            let search = Search::new(&stream, text, 0, i64::MAX);
+            assert_eq!(
+                search.records(0, 10).await.unwrap().len(),
+                expected,
+                "{text}"
+            );
+        }
+
+        let chunk = metrics::Chunk::for_test("m", [(now(), 1.0)].into_iter());
+        let body = metrics::encode_for_test(&chunk);
+        let uri = "/api/o/prometheus/api/v1/write";
+        assert_eq!(
+            send("POST", uri, "paris:p", body).await,
+            StatusCode::NO_CONTENT
+        );
+
+        for (method, uri) in [
+            ("GET", "/api/organizations"),
+            ("GET", "/api/o/streams?type=logs"),
+            ("POST", "/api/o/_query"),
+            ("GET", "/api/o/prometheus/api/v1/query?query=m"),
+            ("GET", "/api/o/prometheus/api/v1/labels"),
+        ] {
+            let status = send(method, uri, "berlin:b", vec![]).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+            let status = send(method, uri, "x:y", vec![]).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+        let form = br#"{"name":"berlin","password":"b"}"#.to_vec();
+        let status = send("POST", "/auth/login", "berlin:b", form).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }

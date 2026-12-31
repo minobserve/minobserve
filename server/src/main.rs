@@ -16,6 +16,7 @@
 //! A small server for logs and metrics on edge devices. It keeps them in Lance tables, and
 //! acknowledges a write only once it is on the disk.
 
+mod clusters;
 mod config;
 mod engine;
 mod files;
@@ -80,6 +81,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let config = config::Config::from_env()?;
     let listener = TcpListener::bind(&config.addr).await?;
     let engine = engine::Engine::open(config.clone()).await?;
+    let router = http::router(engine.clone(), config.clone())?;
     let (used, max) = engine.disk_usage();
     println!(
         "Listening on {}, with {} of {} MB used",
@@ -91,7 +93,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let uploads = tokio::spawn(engine.clone().upload());
     let mut terminate = signal(SignalKind::terminate())?;
     tokio::select! {
-        result = axum::serve(listener, http::router(engine, config)) => result?,
+        result = axum::serve(listener, router) => result?,
         result = maintenance => result?,
         result = uploads => result?,
         // everything acknowledged is on the disk, and clients send the rest again

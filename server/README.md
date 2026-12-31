@@ -13,6 +13,7 @@ TLS: put it behind a proxy if others can reach the network.
 | Variable | Default | |
 |---|---|---|
 | `MINOBSERVE_USER`, `MINOBSERVE_PASSWORD` | | the login, required |
+| `MINOBSERVE_CLUSTERS_FILE` | | logins for other clusters, see [below](#clusters) |
 | `MINOBSERVE_ADDR`, `MINOBSERVE_PORT` | `0.0.0.0`, `5080` | |
 | `MINOBSERVE_DATA_DIR` | `./data/`, in the image `/data` | |
 | `MINOBSERVE_MAX_DISK_MB` | 80% of the free space at the start | the oldest records make room for new ones |
@@ -26,6 +27,30 @@ The default disk limit only ever grows, and is kept in the file `max_disk`. If s
 the disk, the server refuses writes with status 503 until there is space again, and deletes nothing.
 Clients have to send refused writes again, as [minobserve-agent](../agent) does. A record can then
 arrive twice.
+
+## Clusters
+
+With `MINOBSERVE_CLUSTERS_FILE`, many clusters can send to one server. The file has a line
+`name:password` for each of them, where a name has letters, digits and `-_.` only:
+
+```
+berlin-3:a-long-random-password
+paris-1:another-one
+```
+
+The agents of a cluster get its name as `MINOBSERVE_USER`, and its password.
+
+- Such a login can only write. It cannot search, list anything, or log in to the UI.
+- The server gives each log record the field `cluster` with this name, and each metric the label
+  `cluster`. A search for `cluster=berlin-3` finds them, as does `up{cluster="berlin-3"}`.
+- What the agent itself has sent as `cluster` moves to the field `cluster_`, or to the label
+  `exported_cluster`. So no cluster can pass for another.
+- Changes to the file count at once, without a restart. If the new content is not valid, the
+  server reports the line and keeps the last valid list.
+- With the main login, nothing is added.
+
+The passwords and data are only as safe as the way to the server. It has no TLS, so clusters
+elsewhere need a proxy with HTTPS in front of it.
 
 ## S3
 
@@ -65,7 +90,8 @@ are enough. [tests/edge-s3/run.sh](../tests/s3/run.sh) has a complete example.
 
 ## API
 
-All but the login and `/healthz` need basic auth, or the cookie of the login.
+All but the login and `/healthz` need basic auth, or the cookie of the login. The login of a
+[cluster](#clusters) is enough for the first two.
 
 | Request | |
 |---|---|

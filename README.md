@@ -24,6 +24,9 @@ docker run -d -v agent:/data -v /var/log:/var/log:ro -e MINOBSERVE_URL=http://se
     -e MINOBSERVE_LOGS='/var/log/*.log' minobserve-agent
 ```
 
+One server can take the data of many clusters. Each gets a [login of its own](server#clusters), which
+can only write, and by which the server marks all its logs and metrics.
+
 For Kubernetes and k3s, [deploy/k8s.yaml](deploy/k8s.yaml) runs the server, and an agent on each
 node for the logs of all pods. The settings are in the README of the [agent](agent) and the
 [server](server).

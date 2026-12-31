@@ -25,6 +25,8 @@ use arrow_schema::{DataType, Field, Schema};
 use chrono::DateTime;
 use serde_json::{Map, Value};
 
+use crate::clusters;
+
 pub const TIME: &str = "_timestamp";
 /// A JSON object with the fields that have no column, or whose value does not fit into it.
 pub const OVERFLOW: &str = "_overflow";
@@ -111,8 +113,8 @@ impl Chunk {
 }
 
 /// Reads an array of records, one record, or one record per line. Returns how many of them were
-/// no JSON objects.
-pub fn parse(body: &[u8], now: i64) -> Result<(Chunk, usize), String> {
+/// no JSON objects. The records are marked as those of `cluster`, if there is one.
+pub fn parse(body: &[u8], now: i64, cluster: Option<&str>) -> Result<(Chunk, usize), String> {
     let mut chunk = Chunk::default();
     let mut failed = 0;
     for value in serde_json::Deserializer::from_slice(body).into_iter::<Value>() {
@@ -132,6 +134,10 @@ pub fn parse(body: &[u8], now: i64) -> Result<(Chunk, usize), String> {
             let mut flat = Map::new();
             flatten("", record, &mut flat);
             flat.remove(TIME);
+            // after the names have their final form, so that no other spelling remains
+            if let Some(cluster) = cluster {
+                clusters::set_field(&mut flat, cluster);
+            }
             chunk.push(time.unwrap_or(now), &flat);
         }
     }
@@ -439,7 +445,7 @@ mod tests {
             br#"[{"_timestamp":1700000000000000,"A-b":{"C":1,"d":[1,"x"]},"n":null,"code":5},
             {"_timestamp":1700000000000001,"code":"x","_overflow":true,"big":18446744073709551615},
             {"_timestamp":1700000000000002,"code":7.5}, 3]"#;
-        let (chunk, failed) = parse(body, 0).unwrap();
+        let (chunk, failed) = parse(body, 0, None).unwrap();
         assert_eq!(failed, 1);
         let batch = batch(&chunk, None);
         assert_eq!(batch.column_by_name("code").unwrap().null_count(), 2);
@@ -452,12 +458,12 @@ mod tests {
             ]
         );
         assert_eq!(Chunk::decode(&chunk.encode()).unwrap(), chunk);
-        assert!(parse(b"{\"a\":", 0).is_err());
+        assert!(parse(b"{\"a\":", 0, None).is_err());
     }
 
     #[test]
     fn a_projection_finds_values_that_do_not_fit() {
-        let (chunk, _) = parse(b"{\"a\":1,\"b\":2}\n{\"a\":\"x\",\"b\":\"y\"}", 9).unwrap();
+        let (chunk, _) = parse(b"{\"a\":1,\"b\":2}\n{\"a\":\"x\",\"b\":\"y\"}", 9, None).unwrap();
         let batch = batch(&chunk, Some(&["a".to_string()]));
         assert_eq!(
             records(&batch),
@@ -478,11 +484,11 @@ mod tests {
             r#"{"timestamp":"2023-11-14T22:13:20Z"}"#,
             r#"{"_timestamp":"1700000000"}"#,
         ] {
-            let chunk = parse(text.as_bytes(), 5).unwrap().0;
+            let chunk = parse(text.as_bytes(), 5, None).unwrap().0;
             assert_eq!(chunk.rows[0].0, 1_700_000_000_000_000, "{text}");
         }
         assert_eq!(
-            parse(b"{\"timestamp\":\"soon\"}", 5).unwrap().0.rows[0].0,
+            parse(b"{\"timestamp\":\"soon\"}", 5, None).unwrap().0.rows[0].0,
             5
         );
     }

@@ -9,7 +9,7 @@ agent stops reading log files until there is space again, and then goes on where
 | Variable | Default | |
 |---|---|---|
 | `MINOBSERVE_URL` | | the server, such as `https://logs.example.com`, required |
-| `MINOBSERVE_USER`, `MINOBSERVE_PASSWORD` | | the login, required |
+| `MINOBSERVE_USER`, `MINOBSERVE_PASSWORD` | | the login, required; with the login of a [cluster](../server#clusters), the server marks all as from there |
 | `MINOBSERVE_ORG` | `default` | |
 | `MINOBSERVE_CA_FILE` | public authorities | the certificates to trust instead, as PEM |
 | `MINOBSERVE_DATA_DIR` | `./data/`, in the image `/data` | the queue, which has to survive restarts |

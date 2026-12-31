@@ -26,6 +26,8 @@ SECONDS = int(sys.argv[2]) if len(sys.argv) > 2 else 60
 SEED = int(sys.argv[3]) if len(sys.argv) > 3 else random.randrange(10**6)
 PORT, METRICS_PORT = 20000 + os.getpid() % 10000, 30000 + os.getpid() % 10000
 URL = f"http://127.0.0.1:{PORT}"
+# The agent has this login, and claims to be another cluster.
+CLUSTER = "edge-1"
 LOGIN = "Basic " + base64.b64encode(b"u:p").decode()
 FILES = 3
 # No line may be deleted before the agent could read it, however long it was not running.
@@ -57,7 +59,6 @@ class Program:
         self.name, self.process = name, None
         self.dir, self.image = f"{work}/{name}", f"{work}/{name}.img"
         self.env = {**env, "MINOBSERVE_DATA_DIR": self.dir + "/data"}
-        self.env |= {"MINOBSERVE_USER": "u", "MINOBSERVE_PASSWORD": "p"}
         self.log = open(f"{work}/{name}.log", "ab")
         self.stops, self.full_since = [], None
         run("truncate", "-s", f"{megabytes}M", self.image)
@@ -168,6 +169,7 @@ def seen_lines():
         hits = call("_query", body)["hits"]
         assert len(hits) < 100_000
         for hit in hits:
+            assert hit["cluster"] == CLUSTER and hit["cluster_"] == "other", hit
             file, n, _ = hit["message"].split()
             seen[int(file[4:]), int(n[1:])] += 1
         start += 2_000_000
@@ -179,6 +181,9 @@ def seen_scrapes():
     end = int(time.time())
     query = f"query=scrapes&start={end - span}&end={end}&step=0.25"
     result = call("prometheus/api/v1/query_range?" + query)["data"]["result"]
+    for series in result:
+        labels = series["metric"]
+        assert labels["cluster"] == CLUSTER and labels["exported_cluster"] == "other", labels
     return {int(float(value)) for series in result for _, value in series["values"]}
 
 
@@ -189,14 +194,18 @@ def missing():
 
 
 os.mkdir(work + "/logs")
+with open(work + "/clusters", "w") as clusters:
+    clusters.write(f"{CLUSTER}:c\n")
 server = Program("server", 400, {
     "MINOBSERVE_PORT": str(PORT), "MINOBSERVE_ADDR": "127.0.0.1", "MINOBSERVE_MEMORY_MB": "1",
-    "MINOBSERVE_FLUSH_SECONDS": "5",
+    "MINOBSERVE_FLUSH_SECONDS": "5", "MINOBSERVE_CLUSTERS_FILE": work + "/clusters",
+    "MINOBSERVE_USER": "u", "MINOBSERVE_PASSWORD": "p",
 })
 agent = Program("agent", 48, {
     "MINOBSERVE_URL": URL, "MINOBSERVE_LOGS": work + "/logs/*.log", "MINOBSERVE_INTERVAL": "1",
     "MINOBSERVE_SCRAPE": f"http://127.0.0.1:{METRICS_PORT}/metrics",
-    "MINOBSERVE_SCRAPE_INTERVAL": "1",
+    "MINOBSERVE_SCRAPE_INTERVAL": "1", "MINOBSERVE_LABELS": "cluster=other",
+    "MINOBSERVE_USER": CLUSTER, "MINOBSERVE_PASSWORD": "c",
 })
 metrics = http.server.ThreadingHTTPServer(("127.0.0.1", METRICS_PORT), Metrics)
 threading.Thread(target=metrics.serve_forever, daemon=True).start()

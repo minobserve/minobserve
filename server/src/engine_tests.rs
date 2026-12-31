@@ -27,7 +27,7 @@ pub(super) fn config(dir: &Path) -> Config {
 }
 
 pub(super) async fn write(engine: &Engine, records: Value) {
-    let (chunk, _) = record::parse(records.to_string().as_bytes(), now()).unwrap();
+    let (chunk, _) = record::parse(records.to_string().as_bytes(), now(), None).unwrap();
     let stream = "s".to_string();
     let data = Data::Logs { stream, chunk };
     engine.write("o".into(), data).await.unwrap();

@@ -25,6 +25,8 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub user: String,
     pub password: String,
+    /// A file with the logins of the clusters that can only write.
+    pub clusters_file: Option<PathBuf>,
     /// How long a write waits for others to share its fsync.
     pub sync_delay: Duration,
     /// How much may be only in memory and the log before it is written to files.
@@ -66,6 +68,7 @@ impl Config {
                 .into(),
             user: required("MINOBSERVE_USER")?,
             password: required("MINOBSERVE_PASSWORD")?,
+            clusters_file: var("MINOBSERVE_CLUSTERS_FILE").map(PathBuf::from),
             sync_delay: Duration::from_millis(number("MINOBSERVE_SYNC_DELAY_MS", 50)?),
             memory_limit: (number::<u64>("MINOBSERVE_MEMORY_MB", 4)?.max(1) * MB) as usize,
             flush_interval: Duration::from_secs(number("MINOBSERVE_FLUSH_SECONDS", 600)?),
@@ -89,6 +92,7 @@ impl Config {
             data_dir: dir.to_path_buf(),
             user: "u".into(),
             password: "p".into(),
+            clusters_file: None,
             sync_delay: Duration::ZERO,
             memory_limit: 16 << 20,
             flush_interval: Duration::from_secs(600),

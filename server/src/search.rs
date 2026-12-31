@@ -726,7 +726,7 @@ mod tests {
             {"_timestamp": 1e15 as i64 + 2, "message": "all good", "level": "info", "code": 200, "path": "/a b"},
             {"_timestamp": 1e15 as i64 + 3, "message": "request done", "code": "none"},
         ]);
-        let (chunk, _) = record::parse(records.to_string().as_bytes(), 0).unwrap();
+        let (chunk, _) = record::parse(records.to_string().as_bytes(), 0, None).unwrap();
         let rows = chunk.rows.iter().map(|(time, json)| (*time, &**json));
         let batch = to_batch(rows, &chunk.fields, None);
         let reader = Reader::new(&batch);
