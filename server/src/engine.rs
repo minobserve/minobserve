@@ -24,7 +24,7 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::Path,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
@@ -32,6 +32,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use futures::TryStreamExt;
 use lance_core::{Result, cache::LanceCache};
 use minobserve_core::{
     disk::Location,
@@ -46,6 +47,7 @@ use crate::{
     metrics::{self, Metrics},
     record,
     remote::Remote,
+    remote_log::{Claim, RemoteLog, Saved},
     table::{Segment, Table},
 };
 
@@ -73,19 +75,76 @@ pub enum Data {
     },
 }
 
+/// Shows that a write is safe, and where.
+#[derive(Clone, Copy)]
+#[allow(
+    dead_code,
+    reason = "only a write to one of the logs can create what is in it"
+)]
+pub enum Kept {
+    OnDisk(Durable),
+    OnS3(Saved),
+}
+
+/// The write-ahead log.
+enum Log {
+    OnDisk(Journal),
+    OnS3(RemoteLog),
+}
+
+impl Log {
+    fn commit(&mut self, records: &[&[u8]]) -> std::result::Result<Kept, String> {
+        match self {
+            Self::OnDisk(log) => log
+                .commit(records)
+                .map(Kept::OnDisk)
+                .map_err(|e| e.to_string()),
+            Self::OnS3(log) => log.commit(records).map(Kept::OnS3),
+        }
+    }
+
+    fn rotate(&mut self) -> u64 {
+        match self {
+            Self::OnDisk(log) => log.rotate(),
+            Self::OnS3(log) => log.rotate(),
+        }
+    }
+
+    fn size(&self) -> u64 {
+        match self {
+            Self::OnDisk(log) => log.size(),
+            Self::OnS3(log) => log.size(),
+        }
+    }
+
+    /// Deletes files on the disk, and returns the names of those that are to be deleted on S3.
+    fn delete_through(&mut self, number: u64) -> std::result::Result<Vec<String>, String> {
+        match self {
+            Self::OnDisk(log) => {
+                let result = log.delete_through(number);
+                result.map(|()| vec![]).map_err(|e| e.to_string())
+            }
+            Self::OnS3(log) => Ok(log.take_through(number)),
+        }
+    }
+}
+
 struct Write {
     org: String,
     data: Data,
     record: Vec<u8>,
-    reply: oneshot::Sender<std::result::Result<Durable, String>>,
+    reply: oneshot::Sender<std::result::Result<Kept, String>>,
 }
 
 enum Message {
     Write(Box<Write>),
     /// Asks for the number of the last file of the log that goes with the frozen records.
     Freeze(oneshot::Sender<u64>),
-    /// Deletes the files of the log up to this number, and returns their size.
-    Delete(u64, oneshot::Sender<std::result::Result<u64, String>>),
+    /// Deletes the files of the log up to this number, and returns the names of those on S3.
+    Delete(
+        u64,
+        oneshot::Sender<std::result::Result<Vec<String>, String>>,
+    ),
 }
 
 #[derive(Clone)]
@@ -147,6 +206,12 @@ pub struct Engine {
     upload_wake: Notify,
     /// What marks an address on S3 as belonging to this server.
     owner_id: String,
+    /// Only with the log on S3.
+    claim: Option<Claim>,
+    /// The part of the log on S3 whose records are in the local tables.
+    flushed: AtomicU64,
+    /// Files of the log that S3 no longer needs.
+    unused: Mutex<Vec<String>>,
     _lock: File,
 }
 
@@ -273,10 +338,17 @@ impl Engine {
             None => default_max_disk(dir, free_space(dir)?)?,
         };
 
-        let owner_id = match &config.remote {
-            Some(remote) => remote.claim(dir).await?,
-            None => String::new(),
-        };
+        if Remote::is_cache(dir) && !config.log_on_s3 {
+            let message =
+                "The records are on S3 with their log, so MINOBSERVE_S3_LOG has to be set";
+            return Err(io::Error::other(message).into());
+        }
+        let (mut owner_id, mut claim) = (String::new(), None);
+        match &config.remote {
+            Some(remote) if config.log_on_s3 => claim = Some(remote.claim_with_log(dir).await?),
+            Some(remote) => owner_id = remote.claim(dir).await?,
+            None => {}
+        }
 
         let (sender, receiver) = mpsc::channel();
         let mut engine = Self {
@@ -290,16 +362,19 @@ impl Engine {
             wake: Notify::new(),
             upload_wake: Notify::new(),
             owner_id,
+            claim,
+            flushed: AtomicU64::new(0),
+            unused: Mutex::default(),
             _lock: lock,
             config,
         };
         engine.open_tables().await?;
-        let journal = engine.replay().await?;
+        let log = engine.replay().await?;
         let engine = Arc::new(engine);
         let writer = engine.clone();
         thread::Builder::new()
             .name("log".to_string())
-            .spawn(move || writer.write_log(journal, &receiver))?;
+            .spawn(move || writer.write_log(log, &receiver))?;
         Ok(engine)
     }
 
@@ -369,26 +444,54 @@ impl Engine {
     }
 
     /// Brings back what was only in the log when the server stopped.
-    async fn replay(&mut self) -> Result<Journal> {
+    async fn replay(&mut self) -> Result<Log> {
+        let log = match self.claim.clone() {
+            Some(claim) => Log::OnS3(self.replay_s3(RemoteLog::open(claim).await?).await?),
+            None => Log::OnDisk(self.replay_disk().await?),
+        };
+        *self.wal_bytes.get_mut() = log.size();
+        Ok(log)
+    }
+
+    async fn replay_records(&mut self, number: u64, records: Vec<Vec<u8>>) -> Result<()> {
+        for record in records {
+            let Some((org, data)) = Write::decode(&record) else {
+                return Err(io::Error::other("A record of the log is not readable").into());
+            };
+            let store = self.open_store(&org, &data).await?;
+            if number > store.table().flushed() {
+                *self.memory.get_mut() += Self::apply(&store, data);
+            }
+        }
+        Ok(())
+    }
+
+    async fn replay_s3(&mut self, mut log: RemoteLog) -> Result<RemoteLog> {
+        {
+            let mut files = std::pin::pin!(log.read());
+            while let Some((number, records)) = files.try_next().await? {
+                self.replay_records(number, records).await?;
+            }
+        }
+        for store in self.stores() {
+            log.start_after(store.table().flushed());
+        }
+        // a server that came during the start does not know what this one has read
+        log.check().await?;
+        Ok(log)
+    }
+
+    async fn replay_disk(&mut self) -> Result<Journal> {
         let dir = self.config.data_dir.join("wal");
         let mut journal = Journal::open(Location::from(dir)).map_err(io::Error::from)?;
         for file in journal.list() {
             let records = journal.read(file.number).map_err(io::Error::from)?;
-            for record in records {
-                let Some((org, data)) = Write::decode(&record) else {
-                    return Err(io::Error::other("A record of the log is not readable").into());
-                };
-                let store = self.open_store(&org, &data).await?;
-                if file.number > store.table().flushed() {
-                    *self.memory.get_mut() += Self::apply(&store, data);
-                }
-            }
+            self.replay_records(file.number, records).await?;
         }
         // the log may be empty, but its numbers must never start again
         for store in self.stores() {
             journal.start_after(store.table().flushed());
         }
-        *self.wal_bytes.get_mut() = journal.size();
         Ok(journal)
     }
 
@@ -401,7 +504,7 @@ impl Engine {
     }
 
     /// Returns once the data is durable. After an error the client has to send it again.
-    pub async fn write(&self, org: String, data: Data) -> std::result::Result<Durable, String> {
+    pub async fn write(&self, org: String, data: Data) -> std::result::Result<Kept, String> {
         if self.memory.load(Ordering::Relaxed) > 2 * self.config.memory_limit {
             self.wake.notify_one();
             return Err("The records so far cannot be saved to the disk fast enough".to_string());
@@ -429,7 +532,7 @@ impl Engine {
         result.unwrap_or(Err("The server stops".to_string()))
     }
 
-    fn write_log(&self, mut journal: Journal, receiver: &mpsc::Receiver<Message>) {
+    fn write_log(&self, mut log: Log, receiver: &mpsc::Receiver<Message>) {
         while let Ok(mut message) = receiver.recv() {
             let deadline = Instant::now() + self.config.sync_delay;
             let (mut writes, mut size) = (vec![], 0);
@@ -446,40 +549,39 @@ impl Engine {
                 match receiver.recv_timeout(wait) {
                     Ok(next) if size < MAX_BATCH => message = next,
                     Ok(next) => {
-                        self.append(&mut journal, std::mem::take(&mut writes));
+                        self.append(&mut log, std::mem::take(&mut writes));
                         (size, message) = (0, next);
                     }
                     Err(_) => break None,
                 }
             };
-            self.append(&mut journal, writes);
+            self.append(&mut log, writes);
             match other {
                 Some(Message::Freeze(reply)) => {
-                    let through = journal.rotate();
+                    let through = log.rotate();
                     for store in self.stores() {
                         store.freeze(through);
                     }
                     let _ = reply.send(through);
                 }
                 Some(Message::Delete(through, reply)) => {
-                    let before = journal.size();
-                    let result = journal.delete_through(through);
-                    let freed = before - journal.size();
-                    let _ = reply.send(result.map(|()| freed).map_err(|e| e.to_string()));
+                    let result = log.delete_through(through);
+                    self.wal_bytes.store(log.size(), Ordering::Relaxed);
+                    let _ = reply.send(result);
                 }
                 Some(Message::Write(_)) | None => {}
             }
         }
     }
 
-    fn append(&self, journal: &mut Journal, writes: Vec<Write>) {
+    fn append(&self, log: &mut Log, writes: Vec<Write>) {
         if writes.is_empty() {
             return;
         }
         let records: Vec<&[u8]> = writes.iter().map(|write| &*write.record).collect();
         let size: usize = records.iter().map(|record| record.len()).sum();
-        let durable = match journal.commit(&records) {
-            Ok(durable) => durable,
+        let kept = match log.commit(&records) {
+            Ok(kept) => kept,
             Err(error) => {
                 eprintln!("The log cannot be written: {error}");
                 for write in writes {
@@ -506,7 +608,7 @@ impl Engine {
             let store = store.expect("opened before it was sent");
             let bytes = Self::apply(&store, write.data);
             self.memory.fetch_add(bytes, Ordering::Relaxed);
-            let _ = write.reply.send(Ok(durable));
+            let _ = write.reply.send(Ok(kept));
         }
         if self.is_full() {
             self.wake.notify_one();
@@ -553,7 +655,18 @@ impl Engine {
             if let Err(error) = self.tidy().await {
                 eprintln!("Old records cannot be tidied up: {error}");
             }
-            self.upload_wake.notify_one();
+            match (&self.claim, &self.config.remote) {
+                (Some(_), Some(remote)) => self.save(remote).await,
+                _ => self.upload_wake.notify_one(),
+            }
+        }
+    }
+
+    /// Fails while another server has the address on S3.
+    pub async fn lost(&self) {
+        match &self.claim {
+            Some(claim) => claim.lost().await,
+            None => std::future::pending().await,
         }
     }
 
@@ -580,14 +693,36 @@ impl Engine {
             self.memory.fetch_sub(freed, Ordering::Relaxed);
         }
         *frozen = None;
+        self.flushed.store(through, Ordering::Relaxed);
+        if self.claim.is_none() {
+            self.delete_log(through).await?;
+        }
+        Ok(())
+    }
+
+    async fn delete_log(&self, through: u64) -> Result<Vec<String>> {
         let (reply, result) = oneshot::channel();
         let _ = self.sender.send(Message::Delete(through, reply));
         let result = result.await.map_err(io::Error::other)?;
-        let freed = result.map_err(io::Error::other)?;
-        let wal_bytes = self.wal_bytes.load(Ordering::Relaxed);
-        self.wal_bytes
-            .fetch_sub(freed.min(wal_bytes), Ordering::Relaxed);
-        Ok(())
+        Ok(result.map_err(io::Error::other)?)
+    }
+
+    /// Brings the tables on S3 up to date. A log that is there too then needs less.
+    async fn save_once(&self, remote: &Remote) -> Result<u64> {
+        let sent = self.upload_all(remote).await?;
+        let Some(claim) = &self.claim else {
+            return Ok(sent);
+        };
+        // a server that came before the upload may need the log
+        claim.check().await?;
+        let more = self
+            .delete_log(self.flushed.load(Ordering::Relaxed))
+            .await?;
+        let mut unused = std::mem::take(&mut *self.unused.lock().unwrap());
+        unused.extend(more);
+        let result = claim.delete(&mut unused).await;
+        *self.unused.lock().unwrap() = unused;
+        result.map(|()| sent)
     }
 
     async fn tidy(&self) -> Result<()> {
@@ -606,15 +741,25 @@ impl Engine {
         let Some(remote) = &self.config.remote else {
             return std::future::pending().await;
         };
+        if self.claim.is_some() {
+            return std::future::pending().await;
+        }
+        loop {
+            self.save(remote).await;
+            self.upload_wake.notified().await;
+        }
+    }
+
+    /// Goes on until S3 has everything.
+    async fn save(&self, remote: &Remote) {
         let mut retry = MIN_UPLOAD_RETRY;
         loop {
-            match self.upload_all(remote).await {
+            match self.save_once(remote).await {
                 Ok(sent) => {
                     if sent > 0 {
                         println!("Uploaded {} KB", sent >> 10);
                     }
-                    retry = MIN_UPLOAD_RETRY;
-                    self.upload_wake.notified().await;
+                    return;
                 }
                 Err(error) => {
                     eprintln!("Records cannot be uploaded, which will be tried again: {error}");
@@ -637,12 +782,15 @@ impl Engine {
         if due.is_empty() {
             return Ok(0);
         }
-        remote.check_owner(&self.owner_id).await?;
+        match &self.claim {
+            Some(claim) => claim.check().await?,
+            None => remote.check_owner(&self.owner_id).await?,
+        }
         let mut sent = 0;
         for store in due {
             let table = store.table();
             let to = table.files.remote.as_ref().expect("set for all tables");
-            sent += table.upload(to).await?;
+            sent += table.upload(to, self.claim.as_ref()).await?;
         }
         Ok(sent)
     }
@@ -759,3 +907,7 @@ mod tests;
 #[cfg(test)]
 #[path = "remote_tests.rs"]
 mod remote_tests;
+
+#[cfg(test)]
+#[path = "takeover_tests.rs"]
+mod takeover_tests;

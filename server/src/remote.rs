@@ -30,18 +30,23 @@ use lance_table::{
 };
 #[cfg(any(feature = "s3", test))]
 use object_store::DynObjectStore;
-use object_store::{ObjectStoreExt, path::Path};
+use object_store::{ObjectStoreExt, PutMode, path::Path};
 use tokio::io::AsyncReadExt;
 #[cfg(any(feature = "s3", test))]
 use url::Url;
 use uuid::Uuid;
 
-use crate::files::write_synced;
+use crate::{files::write_synced, remote_log::Claim};
 
 /// The smallest part that S3 takes.
 const PART: usize = 5 << 20;
 /// Which server writes to the address, on both sides.
 const OWNER: &str = "s3_owner";
+/// Marks a data directory that is only a cache of S3.
+const CACHE: &str = "s3_cache";
+
+/// The directories with records in a data directory.
+const RECORDS: [&str; 3] = ["logs", "metrics", "wal"];
 
 /// A directory on S3.
 #[derive(Clone, Debug)]
@@ -142,10 +147,14 @@ impl Remote {
             }
             return Ok(id.to_string());
         }
+        if !self.names("epochs").await?.is_empty() {
+            return Err(Error::io(format!(
+                "The log is at {} too, so MINOBSERVE_S3_LOG has to be set",
+                self.uri
+            )));
+        }
         let started = dir.join("s3_takeover");
-        let has_records = ["logs", "metrics", "wal"]
-            .iter()
-            .any(|name| dir.join(name).exists());
+        let has_records = RECORDS.iter().any(|name| dir.join(name).exists());
         let is_taken = self.owner().await?.is_some();
         if is_taken && has_records && !started.exists() {
             return Err(Error::io(format!(
@@ -169,6 +178,31 @@ impl Remote {
             fs::remove_file(started)?;
         }
         Ok(id)
+    }
+
+    /// Makes a server the owner whose data directory is only a cache, which starts empty.
+    pub async fn claim_with_log(&self, dir: &FilePath) -> Result<Claim> {
+        let is_cache = Self::is_cache(dir);
+        for name in RECORDS.iter().filter(|name| dir.join(name).exists()) {
+            if !is_cache {
+                let message = "The data directory has records that may not be on S3. Setting \
+                               MINOBSERVE_S3_LOG needs an empty one";
+                return Err(Error::io(message));
+            }
+            fs::remove_dir_all(dir.join(name))?;
+        }
+        write_synced(dir, CACHE, b"")?;
+        let claim = Claim::new(self).await?;
+        // stops a server that has its log on its own disk
+        let owner = Uuid::new_v4().simple().to_string();
+        let put = self.store.inner.put(&self.path(OWNER), owner.into()).await;
+        put.map_err(failed)?;
+        self.take_over(dir).await?;
+        Ok(claim)
+    }
+
+    pub fn is_cache(dir: &FilePath) -> bool {
+        dir.join(CACHE).exists()
     }
 
     /// Fetches the manifests. The other files stay where they are.
@@ -216,12 +250,47 @@ impl Remote {
             .collect())
     }
 
-    async fn names(&self, dir: &str) -> Result<Vec<String>> {
+    /// Names and sizes.
+    pub async fn files(&self, dir: &str) -> Result<Vec<(String, u64)>> {
         let list = self.store.inner.list(Some(&self.path(dir)));
         list.map_err(failed)
-            .try_filter_map(async |file| Ok(file.location.filename().map(str::to_string)))
+            .try_filter_map(async |file| {
+                let name = file.location.filename();
+                Ok(name.map(|name| (name.to_string(), file.size)))
+            })
             .try_collect()
             .await
+    }
+
+    pub async fn names(&self, dir: &str) -> Result<Vec<String>> {
+        let files = self.files(dir).await?.into_iter();
+        Ok(files.map(|(name, _)| name).collect())
+    }
+
+    pub async fn put(&self, dir: &str, name: &str, content: Vec<u8>) -> Result<()> {
+        let to = self.path(dir).join(name);
+        let put = self.store.inner.put(&to, content.into()).await;
+        put.map(|_| ()).map_err(failed)
+    }
+
+    /// Creates an empty file, or returns false if it is there already.
+    pub async fn create(&self, dir: &str, name: &str) -> Result<bool> {
+        let to = self.path(dir).join(name);
+        let options = PutMode::Create.into();
+        let put = self.store.inner.put_opts(&to, vec![].into(), options);
+        match put.await {
+            Ok(_) => Ok(true),
+            Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
+            Err(error) => Err(failed(error)),
+        }
+    }
+
+    pub async fn exists(&self, dir: &str, name: &str) -> Result<bool> {
+        match self.store.inner.head(&self.path(dir).join(name)).await {
+            Ok(_) => Ok(true),
+            Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(error) => Err(failed(error)),
+        }
     }
 
     async fn newest_version(&self) -> Result<Option<u64>> {
@@ -240,13 +309,16 @@ impl Remote {
         Ok(Some(read_manifest(&self.store, &path, None).await?))
     }
 
-    /// Writes a manifest, and deletes the older ones.
     pub async fn write_manifest(&self, manifest: &mut Manifest) -> Result<()> {
         let path = ManifestNamingScheme::V2.manifest_path(&self.root, manifest.version);
         write_manifest_file_to_path(&self.store, manifest, None, &path, None).await?;
+        Ok(())
+    }
+
+    pub async fn delete_versions_before(&self, newest: u64) -> Result<()> {
         for name in self.names("_versions").await? {
             let version = ManifestNamingScheme::V2.parse_version(&name);
-            if version.is_some_and(|version| version < manifest.version) {
+            if version.is_some_and(|version| version < newest) {
                 self.delete("_versions", &name).await?;
             }
         }
@@ -295,9 +367,16 @@ impl Remote {
     }
 
     pub async fn download(&self, dir: &str, name: &str) -> Result<Vec<u8>> {
-        let found = self.store.inner.get(&self.path(dir).join(name)).await;
-        let bytes = found.map_err(failed)?.bytes().await.map_err(failed)?;
-        Ok(bytes.to_vec())
+        let found = self.find(dir, name).await?;
+        found.ok_or(Error::io(format!("S3 has no file {dir}/{name}")))
+    }
+
+    pub async fn find(&self, dir: &str, name: &str) -> Result<Option<Vec<u8>>> {
+        match self.store.inner.get(&self.path(dir).join(name)).await {
+            Ok(found) => Ok(Some(found.bytes().await.map_err(failed)?.to_vec())),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(error) => Err(failed(error)),
+        }
     }
 
     pub async fn delete_segment(&self, name: &str) -> Result<()> {
@@ -307,7 +386,7 @@ impl Remote {
         Ok(())
     }
 
-    async fn delete(&self, dir: &str, name: &str) -> Result<()> {
+    pub async fn delete(&self, dir: &str, name: &str) -> Result<()> {
         match self.store.inner.delete(&self.path(dir).join(name)).await {
             Err(error) if !matches!(error, object_store::Error::NotFound { .. }) => {
                 Err(failed(error))

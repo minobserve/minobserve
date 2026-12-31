@@ -36,6 +36,7 @@ use crate::{
     files::{Batches, Files},
     index,
     remote::Remote,
+    remote_log::Claim,
     summary::Summary,
     words::Term,
 };
@@ -175,6 +176,7 @@ pub struct Table {
 /// What is on S3.
 struct Uploads {
     version: u64,
+    flushed: Option<String>,
     listed: HashSet<String>,
     /// Also those that the manifest does not list, or no longer.
     segments: HashSet<String>,
@@ -387,13 +389,16 @@ impl Table {
         match &*self.uploads.lock().await {
             None => true,
             Some(uploads) => {
-                segments.len() != uploads.listed.len() || segments.iter().any(|s| !s.is_uploaded())
+                segments.len() != uploads.listed.len()
+                    || segments.iter().any(|s| !s.is_uploaded())
+                    || uploads.flushed != self.metadata(FLUSHED)
             }
         }
     }
 
-    /// Brings the copy on S3 up to date. Returns the number of bytes sent.
-    pub async fn upload(&self, to: &Remote) -> Result<u64> {
+    /// Brings the copy on S3 up to date. Returns the number of bytes sent. With a claim, the log
+    /// is on S3 too, and the table must not change meanwhile.
+    pub async fn upload(&self, to: &Remote, claim: Option<&Claim>) -> Result<u64> {
         let mut uploads = self.uploads.lock().await;
         if uploads.is_none() {
             *uploads = Some(self.read_uploads(to).await?);
@@ -408,12 +413,13 @@ impl Table {
             self.files.upload(to, &segment.name).await?;
             uploads.segments.insert(segment.name.clone());
             sent += segment.local_bytes();
-            if last_commit.elapsed() > Duration::from_secs(60) {
-                self.commit_uploads(to, uploads).await?;
+            // with the log on S3, a part of the table would hide what else the log has
+            if claim.is_none() && last_commit.elapsed() > Duration::from_secs(60) {
+                self.commit_uploads(to, uploads, claim).await?;
                 last_commit = Instant::now();
             }
         }
-        self.commit_uploads(to, uploads).await?;
+        self.commit_uploads(to, uploads, claim).await?;
         Ok(sent)
     }
 
@@ -429,22 +435,27 @@ impl Table {
                 segment.is_uploaded.store(true, Ordering::Relaxed);
             }
         }
-        // an upload that a crash interrupted has to start again
-        for name in to.segments().await? {
-            let is_known = self.segments().iter().any(|s| s.name == name);
-            if !listed.contains(&name) && !is_known {
-                to.delete_segment(&name).await?;
-            }
-        }
+        // an upload that a crash interrupted has to start again, or is deleted after the next commit
+        let mut segments = to.segments().await?;
+        let is_known = |name: &str| self.segments().iter().any(|s| s.name == name);
+        segments.retain(|name| listed.contains(name) || !is_known(name));
+        let flushed = manifest.as_ref();
+        let flushed = flushed.and_then(|m| m.table_metadata.get(FLUSHED).cloned());
         Ok(Uploads {
             version: manifest.map_or(0, |manifest| manifest.version),
-            segments: listed.clone(),
+            flushed,
+            segments: segments.into_iter().chain(listed.clone()).collect(),
             listed,
         })
     }
 
     /// Lists on S3 those segments of the table that are there, and deletes the others.
-    async fn commit_uploads(&self, to: &Remote, uploads: &mut Uploads) -> Result<()> {
+    async fn commit_uploads(
+        &self,
+        to: &Remote,
+        uploads: &mut Uploads,
+        claim: Option<&Claim>,
+    ) -> Result<()> {
         let segments = self.segments();
         let committed = self.committed.lock().unwrap().manifest.clone();
         let Some(mut manifest) = committed else {
@@ -461,9 +472,14 @@ impl Table {
             .filter(is_there)
             .cloned()
             .collect();
+        if claim.is_some() && fragments.len() != manifest.fragments.len() {
+            return Err(Error::internal("The table has changed during its upload"));
+        }
         let files = fragments.iter().flat_map(|fragment| &fragment.files);
         let listed: HashSet<String> = files.map(|file| file.path.clone()).collect();
-        if listed != uploads.listed {
+        let flushed = manifest.table_metadata.get(FLUSHED).cloned();
+        let is_other_server = claim.is_some_and(|claim| !claim.is_own_version(uploads.version));
+        if listed != uploads.listed || flushed != uploads.flushed || is_other_server {
             let infos = segments.iter().filter(|s| listed.contains(&s.name));
             let infos: HashMap<&str, &Info> = infos.map(|s| (&*s.name, &s.info)).collect();
             let infos = serde_json::to_string(&infos)?;
@@ -471,11 +487,20 @@ impl Table {
                 .table_metadata_mut()
                 .insert(SEGMENTS.to_string(), infos);
             manifest.fragments = Arc::new(fragments);
-            manifest.version = uploads.version + 1;
+            // also after a failure, since that write may still arrive later
+            uploads.version = match claim {
+                Some(claim) => claim.version_after(uploads.version)?,
+                None => uploads.version + 1,
+            };
+            manifest.version = uploads.version;
             to.write_manifest(&mut manifest).await?;
-            uploads.version = manifest.version;
-            uploads.listed = listed;
+            (uploads.listed, uploads.flushed) = (listed, flushed);
         }
+        // a server that came before the commit may need what is deleted now
+        if let Some(claim) = claim {
+            claim.check().await?;
+        }
+        to.delete_versions_before(uploads.version).await?;
         for segment in segments.iter() {
             if uploads.listed.contains(&segment.name) {
                 segment.is_uploaded.store(true, Ordering::Relaxed);

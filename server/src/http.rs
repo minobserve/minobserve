@@ -32,7 +32,6 @@ use axum::{
 };
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use hmac::{Hmac, Mac};
-use minobserve_core::journal::Durable;
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -42,7 +41,7 @@ use tower_http::decompression::RequestDecompressionLayer;
 use crate::{
     clusters::Clusters,
     config::Config,
-    engine::{Data, Engine, clean_name, now},
+    engine::{Data, Engine, Kept, clean_name, now},
     metrics::{self, Labels, Metrics, Summary},
     promql::{self, Output, Series},
     record::{self, TIME},
@@ -315,7 +314,7 @@ async fn write_logs(
     let status = json!([{ "name": stream, "successful": count, "failed": failed }]);
     if count > 0 {
         let data = Data::Logs { stream, chunk };
-        let _: Durable = write(&app, &org, data).await?;
+        let _: Kept = write(&app, &org, data).await?;
     }
     Ok(Json(json!({ "code": 200, "status": status })))
 }
@@ -332,12 +331,12 @@ async fn write_metrics(
         None => body.to_vec(),
     };
     let chunk = metrics::parse(&body).map_err(bad_request)?;
-    let _: Durable = write(&app, &org, Data::Metrics { chunk, body }).await?;
+    let _: Kept = write(&app, &org, Data::Metrics { chunk, body }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// The status tells clients to send the data again.
-async fn write(app: &App, org: &str, data: Data) -> Result<Durable, Failure> {
+async fn write(app: &App, org: &str, data: Data) -> Result<Kept, Failure> {
     let result = app.engine.write(clean_name(org), data).await;
     result.map_err(|message| Failure(StatusCode::SERVICE_UNAVAILABLE, message))
 }

@@ -54,18 +54,23 @@ moments at which a machine can stop:
 | Lines ([lines.rs](core/src/lines.rs)) | Splitting a file into lines skips no byte. |
 | The whole way ([system.rs](core/proofs/system.rs)) | A line is always at the server, in the queue, or still in its file, and there is always a way on after which all lines are in the tables. |
 
-The first three are about the code that runs. The last is about a model of the design, which has the
-network, lost and repeated messages, and both logs.
+| Taking over on S3 ([takeover.rs](core/proofs/takeover.rs)) | With the [log on S3](server#when-the-disk-does-not-last), each later server finds all confirmed records, even while old servers go on, and requests arrive late or repeatedly. |
+
+The first three are about the code that runs. The last two are about models of the design. They have the
+network, lost, late and repeated messages, and the logs.
 
 Types carry two results into the code that is not proven. The queue gives up a batch only for a
 `Receipt`, which needs a reply of the server. The server can only send a success with a `Durable`,
-which only a synced write to the log creates.
+which only a synced write to the log creates, or with a `Saved`, which needs a write to S3 and a check
+after it.
 
 ### What is assumed
 
 - [disk.rs](core/src/disk.rs), the only code of `core/` that is not proven, says what the operating
   system does. Mainly: what `fsync` has confirmed survives. A disk or hypervisor that confirms too
   early breaks this.
+- S3 keeps what it has confirmed, a read sees all earlier writes, and a file that must not exist yet
+  can only be created once.
 - CRC-32 finds each record that was only partly written.
 - The code around `core/` is tested, not proven: reading and following files, HTTP, and the way
   from the server's log to the Lance tables.
@@ -89,6 +94,7 @@ cargo test                                        # after web/build.sh
 sudo tests/failures.py target/x86_64-unknown-linux-musl/release # crashes, power loss, full disks
 tests/k3s.sh                                      # the same in Kubernetes, with its log rotation
 SERVER_BIN=... MINIO_BIN=... tests/s3/run.sh      # S3 with OpenBao, and outages of both
+SERVER_BIN=... MINIO_BIN=... python3 tests/s3/takeover.py # the log on S3, servers that come and go
 ```
 
 ## License

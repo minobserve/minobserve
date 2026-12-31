@@ -21,7 +21,8 @@ TLS: put it behind a proxy if others can reach the network.
 | `MINOBSERVE_MEMORY_MB` | 4 | records in memory before they go into a file; twice as many at most |
 | `MINOBSERVE_FLUSH_SECONDS` | 600 | seconds after which they go into a file in any case |
 | `MINOBSERVE_S3_URI` | | `s3://bucket/device`, see [below](#s3) |
-| `MINOBSERVE_SYNC_DELAY_MS` | 50 | how long a write waits for others, to share one fsync |
+| `MINOBSERVE_S3_LOG` | 0 | 1 for a disk that does not last, see [below](#when-the-disk-does-not-last) |
+| `MINOBSERVE_SYNC_DELAY_MS` | 50, or 1000 with `MINOBSERVE_S3_LOG` | how long a write waits for others, to share one fsync or one write to S3 |
 
 The default disk limit only ever grows, and is kept in the file `max_disk`. If something else fills
 the disk, the server refuses writes with status 503 until there is space again, and deletes nothing.
@@ -58,7 +59,7 @@ Only a server built with `FEATURES=s3` has this. With `MINOBSERVE_S3_URI`, all s
 the newest ones as a cache. Each device needs an address of its own. The tables there are complete
 Lance tables, apart from the last minutes.
 
-- Writes never wait for S3. If it is away, segments wait on the disk.
+- Writes do not wait for S3. If it is away, segments wait on the disk.
 - At the disk limit, only segments that are on S3 lose their local copy. If that is not enough, the
   server refuses writes with status 503 until S3 is back. Nothing is deleted. The write-ahead log
   can exceed the limit by a few times `MINOBSERVE_MEMORY_MB`.
@@ -69,7 +70,7 @@ Lance tables, apart from the last minutes.
 - A search first looks at the summary of each segment, which stays on the disk. Counts over time, by
   level or by another field with at most 16 values often need nothing else. Neither do words that
   are nowhere. All else reads only the parts of the files that can match.
-- The first start needs S3. Later ones do not.
+- The first start needs S3. Later ones do not, unless the log is there too.
 - Lists of metrics and labels without a time range cover only what is on the disk.
 
 The bucket and keys come from the usual variables: `AWS_REGION`, `AWS_ENDPOINT_URL` for other
@@ -87,6 +88,30 @@ and delete below its address.
 With OpenBao or Vault as the issuer, its agent keeps the token file fresh. The agent reads the token
 again every `static_secret_render_interval`, by default 5 minutes. For tokens of an hour, 30 minutes
 are enough. [tests/edge-s3/run.sh](../tests/s3/run.sh) has a complete example.
+
+### When the disk does not last
+
+Containers of some clouds, such as those of Cloudflare, start with an empty disk each time. With
+`MINOBSERVE_S3_LOG=1`, the server replies to a write only once S3 has it, in `wal/`. The local disk is
+only a cache, which each start empties. A new server reads the lists of the tables and the log, and
+goes on where the last one stopped.
+
+- A write takes about a second, most of which is `MINOBSERVE_SYNC_DELAY_MS`. While S3 is away, the
+  server refuses writes with status 503, and the agents keep the data.
+- All writes of that time share one `PUT` and one `HEAD`. A shorter delay means more requests, which
+  S3 and R2 charge for. Without writes there are almost none.
+- The server that starts last has the address. Any other notices it before its next reply, and stops
+  with an error. So the old one may still run during an update, but never let two servers restart
+  each other: only one at a time should be meant to run.
+- Each start leaves an empty file in `epochs/`. Nothing may delete these, since an old server that
+  was frozen could then go on.
+- The bucket has to support `If-None-Match` for `PUT`, as AWS, R2 and MinIO do.
+- An existing server without this setting has its newest records only on its disk. To change over, stop
+  the agents, wait for `MINOBSERVE_FLUSH_SECONDS` and the message about the upload, and start a server with
+  an empty data directory. There is no way back to a log on the disk at the same address.
+
+For R2, set `AWS_ENDPOINT_URL=https://ACCOUNT.r2.cloudflarestorage.com`, `AWS_REGION=auto`, and the
+keys of an R2 token that can read and write the bucket. So far this is tested with MinIO only.
 
 ## API
 

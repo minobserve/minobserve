@@ -37,6 +37,8 @@ pub struct Config {
     pub max_age: Option<Duration>,
     /// Where on S3 all records go, so that the local disk needs only the newest.
     pub remote: Option<Remote>,
+    /// Whether a write waits for S3, so that the local disk need not last.
+    pub log_on_s3: bool,
 }
 
 fn var(name: &str) -> Option<String> {
@@ -56,6 +58,18 @@ impl Config {
     pub fn from_env() -> Result<Self, String> {
         let required = |name: &str| var(name).ok_or(format!("{name} has to be set"));
         let days: u64 = number("MINOBSERVE_MAX_AGE_DAYS", 0)?;
+        let remote = match var("MINOBSERVE_S3_URI") {
+            Some(uri) => {
+                Some(Remote::from_env(&uri).map_err(|e| format!("MINOBSERVE_S3_URI: {e}"))?)
+            }
+            None => None,
+        };
+        let log_on_s3 = number("MINOBSERVE_S3_LOG", 0u8)? > 0;
+        if log_on_s3 && remote.is_none() {
+            return Err("MINOBSERVE_S3_LOG needs MINOBSERVE_S3_URI".to_string());
+        }
+        // each write to S3 costs money
+        let sync_delay = if log_on_s3 { 1000 } else { 50 };
         let max_disk: u64 = number("MINOBSERVE_MAX_DISK_MB", 0)?;
         Ok(Self {
             addr: format!(
@@ -69,17 +83,13 @@ impl Config {
             user: required("MINOBSERVE_USER")?,
             password: required("MINOBSERVE_PASSWORD")?,
             clusters_file: var("MINOBSERVE_CLUSTERS_FILE").map(PathBuf::from),
-            sync_delay: Duration::from_millis(number("MINOBSERVE_SYNC_DELAY_MS", 50)?),
+            sync_delay: Duration::from_millis(number("MINOBSERVE_SYNC_DELAY_MS", sync_delay)?),
             memory_limit: (number::<u64>("MINOBSERVE_MEMORY_MB", 4)?.max(1) * MB) as usize,
             flush_interval: Duration::from_secs(number("MINOBSERVE_FLUSH_SECONDS", 600)?),
             max_disk: (max_disk > 0).then_some(max_disk * MB),
             max_age: (days > 0).then_some(Duration::from_secs(days * 86_400)),
-            remote: match var("MINOBSERVE_S3_URI") {
-                Some(uri) => {
-                    Some(Remote::from_env(&uri).map_err(|e| format!("MINOBSERVE_S3_URI: {e}"))?)
-                }
-                None => None,
-            },
+            remote,
+            log_on_s3,
         })
     }
 }
@@ -99,6 +109,7 @@ impl Config {
             max_disk: None,
             max_age: None,
             remote: None,
+            log_on_s3: false,
         }
     }
 }

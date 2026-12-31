@@ -27,6 +27,7 @@ mod metrics;
 mod promql;
 mod record;
 mod remote;
+mod remote_log;
 mod search;
 mod summary;
 mod table;
@@ -82,6 +83,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind(&config.addr).await?;
     let engine = engine::Engine::open(config.clone()).await?;
     let router = http::router(engine.clone(), config.clone())?;
+    let superseded = engine.clone();
     let (used, max) = engine.disk_usage();
     println!(
         "Listening on {}, with {} of {} MB used",
@@ -96,6 +98,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         result = axum::serve(listener, router) => result?,
         result = maintenance => result?,
         result = uploads => result?,
+        () = superseded.lost() => return Err("Another server has taken over the address on S3".into()),
         // everything acknowledged is on the disk, and clients send the rest again
         _ = terminate.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
