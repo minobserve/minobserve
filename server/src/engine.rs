@@ -912,11 +912,11 @@ impl Engine {
 
     pub fn log_stream(&self, org: &str, stream: &str) -> Option<Arc<Logs>> {
         let logs = self.logs.read().unwrap();
-        logs.get(&(org.to_string(), stream.to_string())).cloned()
+        logs.get(&(clean_name(org), clean_name(stream))).cloned()
     }
 
     pub fn metrics(&self, org: &str) -> Option<Arc<Metrics>> {
-        self.metrics.read().unwrap().get(org).cloned()
+        self.metrics.read().unwrap().get(&clean_name(org)).cloned()
     }
 }
 

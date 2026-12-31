@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use crate::{
     api::{self, PAGE_SIZE, Search},
-    backend::filter,
+    backend::{Rows, filter},
     chart::Bars,
     controls::{Problem, TimeControls},
     query::{Histogram, Level, Range, count, filter_term, level_field, step_seconds},
@@ -85,7 +85,7 @@ pub fn Logs() -> impl IntoView {
     let is_loading_more = RwSignal::new(false);
     let more_problem = RwSignal::new(None::<String>);
     Effect::new(move || {
-        let count = first_rows.value().map_or(0, |(rows, _)| rows.len());
+        let count = first_rows.value().map_or(0, |(rows, _)| rows.hits.len());
         more_rows.set(vec![]);
         more_problem.set(None);
         is_loading_more.set(false);
@@ -95,7 +95,7 @@ pub fn Logs() -> impl IntoView {
         let Some((rows, search)) = first_rows.value() else {
             return;
         };
-        let from = rows.len() + more_rows.with_untracked(Vec::len);
+        let from = rows.hits.len() + more_rows.with_untracked(Vec::len);
         is_loading_more.set(true);
         spawn_local(async move {
             let reply = state.request(search.rows(from)).await;
@@ -109,7 +109,7 @@ pub fn Logs() -> impl IntoView {
             }
             is_loading_more.set(false);
             match reply {
-                Some(Ok(rows)) => {
+                Some(Ok(Rows { hits: rows, .. })) => {
                     has_more.set(rows.len() == PAGE_SIZE);
                     more_rows.update(|all| all.extend(rows));
                 }
@@ -161,7 +161,10 @@ pub fn Logs() -> impl IntoView {
     let pick_time = move |start, end| state.go(|view| view.range = Range::Between(start, end));
     let level = Signal::derive(move || search.with(|search| search.as_ref()?.level.clone()));
     let rows = move || {
-        let rows = first_rows.value().map(|(rows, _)| rows).unwrap_or_default();
+        let rows = first_rows
+            .value()
+            .map(|(rows, _)| rows.hits)
+            .unwrap_or_default();
         rows.into_iter()
             .map(|record| view! { <Row record level /> })
             .collect_view()
@@ -169,7 +172,9 @@ pub fn Logs() -> impl IntoView {
     let is_waiting = move || first_rows.is_loading.get() || histogram.is_loading.get();
     let empty = move || {
         let no_streams = streams.value().is_some_and(|list| list.is_empty());
-        let no_rows = first_rows.value().is_some_and(|(rows, _)| rows.is_empty());
+        let no_rows = first_rows
+            .value()
+            .is_some_and(|(rows, _)| rows.hits.is_empty());
         let is_missing = !no_streams && streams.value().is_some() && fields.with(Option::is_none);
         let text = if no_streams {
             "No logs have arrived yet."
@@ -182,6 +187,7 @@ pub fn Logs() -> impl IntoView {
         };
         Some(view! { <p>{text}</p> })
     };
+    let notice = Signal::derive(move || first_rows.value()?.0.notice);
     view! {
         <form class="controls" on:submit=submit>
             <select aria-label="Stream" on:change=pick_stream>{options}</select>
@@ -195,6 +201,7 @@ pub fn Logs() -> impl IntoView {
             <TimeControls />
         </form>
         <Problem text=Signal::derive(move || streams.error().or(first_rows.error()).or(histogram.error())) />
+        <Problem text=notice />
         <section class:waiting=is_waiting aria-busy=move || is_waiting().to_string()>
             <h2>{total}</h2>
             <Bars histogram=shown on_pick=pick_time />

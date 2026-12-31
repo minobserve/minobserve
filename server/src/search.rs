@@ -34,7 +34,7 @@ use serde_json::{Map, Value};
 use crate::{
     index,
     logs::{Logs, Snapshot},
-    record::{Cell, Chunk, Fields, OVERFLOW, Reader, TEXT_FIELDS, TIME, to_batch},
+    record::{Cell, Chunk, Fields, OVERFLOW, Reader, TEXT_FIELDS, TIME, clean_field, to_batch},
     summary::{GROUP, Summary},
     table::Segment,
     words::{self, Term},
@@ -140,14 +140,14 @@ fn compare(cell: &Cell, operator: Operator, value: &str) -> Option<bool> {
 
 impl Condition {
     /// Reads a search like `timeout -debug level=error code>=500 path="/a b"`. Words are looked
-    /// up in the text fields. A name that is no field makes the term a word.
-    fn parse(search: &str, is_field: impl Fn(&str) -> bool) -> Vec<Self> {
+    /// up in the text fields.
+    fn parse(search: &str) -> Vec<Self> {
         let conditions = split_terms(search).into_iter().filter_map(|term| {
             let (exclude, term) = match term.strip_prefix('-') {
                 Some(rest) if !rest.is_empty() => (true, rest),
                 _ => (false, term.as_str()),
             };
-            if let Some(condition) = Self::parse_field(term, exclude, &is_field) {
+            if let Some(condition) = Self::parse_field(term, exclude) {
                 return Some(condition);
             }
             let terms = words::terms(&unquote(term));
@@ -156,10 +156,11 @@ impl Condition {
         conditions.collect()
     }
 
-    fn parse_field(term: &str, exclude: bool, is_field: impl Fn(&str) -> bool) -> Option<Self> {
+    fn parse_field(term: &str, exclude: bool) -> Option<Self> {
         let end = term.find(['=', '!', '<', '>'])?;
         let (name, rest) = term.split_at(end);
-        if name != TIME && !is_field(name) {
+        let is_name = |c: char| c.is_alphanumeric() || "_.-@".contains(c);
+        if name.is_empty() || !name.chars().all(is_name) {
             return None;
         }
         let operators = [
@@ -174,7 +175,7 @@ impl Condition {
             .into_iter()
             .find_map(|(text, operator)| Some((operator, rest.strip_prefix(text)?)))?;
         Some(Self::Field {
-            name: name.to_string(),
+            name: clean_field(name),
             operator,
             value: unquote(value),
             exclude,
@@ -343,6 +344,17 @@ pub struct Search {
 /// Where a record is: time, source, row. Later records are greater.
 type Place = (i64, usize, u32);
 
+/// What may be wrong with the search, though it has a result.
+pub fn notice(logs: &Logs, text: &str) -> Option<String> {
+    let conditions = Condition::parse(text);
+    let mut names = conditions.iter().filter_map(Condition::field);
+    let name = names.find(|name| *name != TIME && logs.is_missing(name))?;
+    Some(format!(
+        "No record of this stream has a field \"{name}\". Put quotes around the whole term to \
+         search for its words instead"
+    ))
+}
+
 impl Search {
     pub fn new(logs: &Logs, text: &str, start: i64, end: i64) -> Self {
         let Snapshot {
@@ -364,7 +376,7 @@ impl Search {
             fields,
         });
         Self {
-            conditions: Condition::parse(text, |name| logs.has_field(name)),
+            conditions: Condition::parse(text),
             start,
             end,
             sources,
@@ -730,8 +742,7 @@ mod tests {
         let rows = chunk.rows.iter().map(|(time, json)| (*time, &**json));
         let batch = to_batch(rows, &chunk.fields, None);
         let reader = Reader::new(&batch);
-        let is_field = |name: &str| chunk.fields.iter().any(|(field, _)| field == name);
-        let conditions = Condition::parse(search, is_field);
+        let conditions = Condition::parse(search);
         let rows = 0..batch.num_rows();
         rows.filter(|row| conditions.iter().all(|c| c.matches(&reader, *row)))
             .map(|row| row as i64 + 1)
@@ -755,7 +766,12 @@ mod tests {
             ("code=none", vec![3]),
             ("-code>300", vec![2]),
             ("path=\"/a b\"", vec![2]),
+            ("Level=error", vec![1]),
             ("nofield=timeout", vec![]),
+            ("-nofield=timeout", vec![1, 2, 3]),
+            ("\"nofield=timeout\"", vec![]),
+            ("\"request=timeout\"", vec![1]),
+            ("http://a?b=c", vec![]),
             ("-", vec![1, 2, 3]),
         ] {
             assert_eq!(found(search), expected, "{search}");

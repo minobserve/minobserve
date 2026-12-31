@@ -18,7 +18,11 @@ use std::ops::Range;
 use serde_json::{Map, Value, json};
 
 use super::*;
-use crate::{promql, promql::Output, search::Search};
+use crate::{
+    promql,
+    promql::Output,
+    search::{self, Search},
+};
 
 pub(super) const T0: i64 = 1_700_000_000_000_000;
 
@@ -398,4 +402,30 @@ async fn a_record_from_the_future_does_not_protect_old_ones() {
     let search = Search::new(&logs, "", 0, now() + 2 * day);
     let left = search.records(0, 10).await.unwrap();
     assert!(left.iter().map(|r| &r["message"]).eq(["future", "new"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn finds_fields_beyond_the_names_it_knows() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(config(dir.path())).await.unwrap();
+    let is_missing = |text: &str| {
+        let logs = engine.log_stream("O", "S").unwrap();
+        search::notice(&logs, text).is_some()
+    };
+    write(&engine, json!([{"_timestamp": T0, "message": "user bob"}])).await;
+    assert!(is_missing("user=bob"));
+    assert!(!is_missing("Message=x _timestamp>0 \"user=bob\""));
+    for part in 0..3 {
+        let fields = (0..500).map(|n| (format!("f{part}_{n}"), json!(n)));
+        write(&engine, json!([fields.collect::<Map<_, _>>()])).await;
+    }
+    write(&engine, json!([{"_timestamp": T0 + 1, "User": "bob"}])).await;
+    // whatever is in memory, and then in a segment
+    for _ in 0..2 {
+        assert_eq!(search(&engine, "user=bob").await.len(), 1);
+        assert_eq!(search(&engine, "user=bob").await[0]["user"], "bob");
+        assert_eq!(search(&engine, "user=eve").await.len(), 0);
+        assert!(!is_missing("user=bob"));
+        engine.flush(&mut None).await.unwrap();
+    }
 }

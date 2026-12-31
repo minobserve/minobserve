@@ -146,9 +146,11 @@ impl Logs {
         (state.fields.clone(), state.extra.clone())
     }
 
-    pub fn has_field(&self, name: &str) -> bool {
+    /// Whether no record has the field. Beyond so many names, the server does not know it.
+    pub fn is_missing(&self, name: &str) -> bool {
         let state = self.state.read().unwrap();
-        state.fields.iter().any(|(field, _)| field == name) || state.extra.contains(name)
+        let has = state.fields.iter().any(|(field, _)| field == name);
+        !has && !state.extra.contains(name) && state.extra.len() < MAX_NAMES
     }
 
     pub fn freeze(&self, through: u64) {

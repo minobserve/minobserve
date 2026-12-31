@@ -51,7 +51,7 @@ use crate::{
     promql::{self, Output, Series},
     quotas::Quotas,
     record::{self, MAX_CHUNK, Refused, TIME},
-    search::Search,
+    search::{self, Search},
     serve::Peer,
 };
 
@@ -713,6 +713,7 @@ async fn search(
     let logs = app.engine.log_stream(&org, &request.stream);
     let not_found = || format!("There is no log stream {}", request.stream);
     let logs = logs.ok_or_else(|| Failure(StatusCode::NOT_FOUND, not_found()))?;
+    let notice = search::notice(&logs, &request.search);
     let search = Search::new(&logs, &request.search, request.start, request.end);
     if request.step.is_some() || request.by.is_some() {
         let step = request.step.map(|step| step.clamp(1, 1 << 30) * SECOND);
@@ -720,7 +721,8 @@ async fn search(
         let counts = counts
             .into_iter()
             .map(|((time, value), count)| json!([time, value, count]));
-        return Ok(Json(json!({ "counts": counts.collect::<Vec<_>>() })));
+        let counts: Vec<_> = counts.collect();
+        return Ok(Json(json!({ "counts": counts, "notice": notice })));
     }
     if request.from.saturating_add(request.size) > MAX_ROWS {
         return Err(bad_request(format!(
@@ -728,7 +730,7 @@ async fn search(
         )));
     }
     let hits = search.records(request.from, request.size).await?;
-    Ok(Json(json!({ "hits": hits })))
+    Ok(Json(json!({ "hits": hits, "notice": notice })))
 }
 
 /// A time as Prometheus accepts it: seconds since 1970, or RFC 3339.

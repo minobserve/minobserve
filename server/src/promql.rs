@@ -36,6 +36,8 @@ const NAME: &str = "__name__";
 /// The value with which Prometheus ends a series.
 const STALE: u64 = 0x7ff0_0000_0000_0002;
 const MAX_STEPS: usize = 11_000;
+/// The stack of a thread has room for four times as many.
+const MAX_OPERATORS: usize = 250;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -151,8 +153,43 @@ fn collect<'a>(expr: &'a Expr, times: &[i64], needed: &mut Needed<'a>) -> Result
     Ok(())
 }
 
+/// How many characters and words there are that can nest an expression.
+fn count_operators(query: &str) -> usize {
+    let (mut count, mut quote, mut is_escaped, mut in_comment) = (0, None, false, false);
+    let mut words = String::new();
+    for c in query.chars() {
+        if in_comment {
+            in_comment = c != '\n' && c != '\r';
+        } else if let Some(end) = quote {
+            quote = (is_escaped || c != end).then_some(end);
+            is_escaped = c == '\\' && !is_escaped;
+        } else {
+            in_comment = c == '#';
+            quote = matches!(c, '"' | '\'' | '`').then_some(c);
+            count += usize::from("([+-*/%^=!<>".contains(c));
+            let is_word = c.is_alphanumeric() || c == '_' || c == ':';
+            words.push(if is_word { c } else { ' ' });
+        }
+    }
+    let is_operator = |word: &&str| {
+        let operators = ["and", "or", "unless", "atan2"];
+        operators.iter().any(|o| word.eq_ignore_ascii_case(o))
+    };
+    count + words.split(' ').filter(is_operator).count()
+}
+
+/// Refuses what could be nested so deep that the stack has no room for it.
+fn parse(query: &str) -> Result<Expr> {
+    if count_operators(query) > MAX_OPERATORS {
+        return Err(format!(
+            "The query has more than {MAX_OPERATORS} operators and brackets"
+        ));
+    }
+    promql_parser::parser::parse(query)
+}
+
 pub async fn query(metrics: Option<&Metrics>, query: &str, times: &[i64]) -> Result<Output> {
-    let expr = promql_parser::parser::parse(query)?;
+    let expr = parse(query)?;
     let mut loaded = Loaded::default();
     let mut needed = vec![];
     collect(&expr, times, &mut needed)?;
@@ -185,7 +222,7 @@ fn with_name(selector: &VectorSelector) -> Matchers {
 }
 
 pub fn parse_selector(text: &str) -> Result<Matchers> {
-    match promql_parser::parser::parse(text)? {
+    match parse(text)? {
         Expr::VectorSelector(selector) => Ok(with_name(&selector)),
         _ => Err(format!("{text} does not select series")),
     }
@@ -1148,6 +1185,36 @@ mod tests {
             )
         });
         series.collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deep_queries_do_not_end_the_server() {
+        let nest = |n: usize| {
+            [
+                format!("{}1{}", "(".repeat(n), ")".repeat(n)),
+                format!("{}1", "-".repeat(n)),
+                format!("1{}", "+1".repeat(n)),
+                format!("a{}", " or a".repeat(n)),
+                format!("{}a{}", "abs(".repeat(n), ")".repeat(n)),
+                format!("a{}", "[1m:1m]".repeat(n)),
+                format!("# \"\n{}1{}", "(".repeat(n), ")".repeat(n)),
+                format!("a{{b=\"\\\\\"}}{}", "+1".repeat(n)),
+            ]
+        };
+        let check = async |text: String| query(None, &text, &[0]).await;
+        for text in nest(100_000) {
+            // on a worker thread, whose stack is smaller
+            let result = tokio::spawn(async move { check(text).await }).await;
+            assert!(result.unwrap().unwrap_err().contains("more than 250"));
+        }
+        for text in nest(MAX_OPERATORS - 1) {
+            let _ = tokio::spawn(async move { check(text).await })
+                .await
+                .unwrap();
+        }
+        let names = vec!["my-pod-(1)"; 1000].join("|");
+        let text = format!("a{{pod=~\"{names}\"}}");
+        assert!(check(text).await.is_ok());
     }
 
     #[test]

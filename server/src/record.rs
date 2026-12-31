@@ -308,6 +308,13 @@ fn time(value: &Value) -> Option<i64> {
 
 /// Gives each nested value a field of its own, within limits. Beyond them, objects stay JSON text,
 /// and other values are together in the field [`MORE`].
+/// The form that the name of a field gets.
+pub fn clean_field(name: &str) -> String {
+    let chars = name.chars();
+    let chars = chars.map(|c| if c.is_alphanumeric() { c } else { '_' });
+    chars.flat_map(char::to_lowercase).collect()
+}
+
 fn flatten(record: Map<String, Value>) -> Map<String, Value> {
     let mut flat = Flat {
         fields: Map::new(),
@@ -343,11 +350,7 @@ struct Flat {
 impl Flat {
     fn add(&mut self, prefix: &str, record: impl IntoIterator<Item = (String, Value)>) {
         for (name, value) in record {
-            let mut name: String = name
-                .chars()
-                .map(|c| if c.is_alphanumeric() { c } else { '_' })
-                .flat_map(char::to_lowercase)
-                .collect();
+            let mut name = clean_field(&name);
             if !prefix.is_empty() {
                 name = format!("{prefix}_{name}");
             }

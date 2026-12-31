@@ -18,6 +18,10 @@ from the disk, so that a changed UI needs no new server.
 | `path="/a b"` | with this value, which has a space |
 | `-debug`, `-level=info` | without it |
 
+The name of a field can have its original form, such as `User.Name=bob` for the field `user_name`. If no
+record of the stream has the field, the UI says so. For text that looks like a field, put quotes around
+all of it: `"user=bob"` finds records with both words.
+
 A record has to match all terms. There is no `OR`.
 
 ## Test
