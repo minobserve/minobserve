@@ -1,0 +1,58 @@
+name: CI
+on:
+  push: { branches: [main] }
+  pull_request:
+
+permissions: { contents: read }
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # the version that Verus needs
+  RUSTUP_TOOLCHAIN: 1.100.1
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { persist-credentials: false }
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal -c rustfmt,clippy -t wasm32-unknown-unknown
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked -p minobserve-server --features s3 -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo fmt --check && cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
+        working-directory: web
+
+  # crashes, power loss, full disks and log rotation
+  failures:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { persist-credentials: false }
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - run: cargo build --locked --release -p minobserve-agent -p minobserve-server
+      - run: sudo python3 tests/failures.py target/release 60
+
+  proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      VERSION: 0.2026.12.20.7c69201
+      SHA256: eadaef1792343e7bb8c220d63411d228d898085f5a66bca79e15754cf443b365
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { persist-credentials: false }
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - run: |
+          curl -fsSLo verus.zip "https://github.com/verus-lang/verus/releases/download/release/$VERSION/verus-$VERSION-x86-linux.zip"
+          echo "$SHA256  verus.zip" | sha256sum -c
+          unzip -q verus.zip -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/verus-x86-linux" >>"$GITHUB_PATH"
+      - run: ./verify.sh
