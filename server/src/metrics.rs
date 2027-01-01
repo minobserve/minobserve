@@ -38,6 +38,7 @@ use prost::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    budget::{Budget, Charges, STREAM},
     clusters::CLUSTER,
     engine::now,
     files::Files,
@@ -46,6 +47,10 @@ use crate::{
 };
 
 const DESCRIPTIONS: &str = "edge.metrics";
+const CHARGES: &str = "edge.charges";
+/// Names that are longer have no description, and longer texts lose their end.
+const MAX_NAME: usize = 256;
+const MAX_HELP: usize = 1024;
 /// The samples of a row are read all or none, so this keeps short time ranges fast.
 const MAX_SAMPLES: usize = 2048;
 const ROWS: usize = 256;
@@ -114,6 +119,13 @@ pub type Labels = BTreeMap<String, String>;
 pub struct Description {
     pub kind: String,
     pub help: String,
+}
+
+/// By the name of the metric and the cluster that it came from, which is empty for the main login.
+type Descriptions = BTreeMap<String, BTreeMap<String, Description>>;
+
+fn shorten(help: &str) -> String {
+    help[..help.floor_char_boundary(MAX_HELP)].to_string()
 }
 
 /// The samples of one request. The name of a series is that of the metric, and the other labels
@@ -307,10 +319,13 @@ impl Chunk {
         match part {
             Part::Series(series) => self.add_series(series),
             Part::Metadata(metadata) => {
+                if metadata.name.len() > MAX_NAME {
+                    return;
+                }
                 let kind = KINDS.get(metadata.kind as usize).unwrap_or(&"Unknown");
                 let description = Description {
                     kind: kind.to_string(),
-                    help: metadata.help,
+                    help: shorten(&metadata.help),
                 };
                 self.bytes += ENTRY + metadata.name.len() + description.help.len();
                 self.descriptions.push((metadata.name, description));
@@ -365,12 +380,38 @@ fn normalize(samples: &mut Vec<Sample>) {
     }
 }
 
-#[derive(Default)]
 struct State {
     active: Series,
     active_bytes: usize,
     frozen: Option<Frozen>,
-    descriptions: BTreeMap<String, Description>,
+    descriptions: Descriptions,
+    /// Whether some of the descriptions are only in the log.
+    is_changed: bool,
+    /// The room that the descriptions take.
+    texts: Charges,
+    /// The room that the table takes.
+    charges: Charges,
+}
+
+impl State {
+    /// Keeps what other clusters said about a metric, since one of them could say anything.
+    fn describe(&mut self, cluster: &str, name: String, description: Description) {
+        let old = self.descriptions.get(&name);
+        let old = old.and_then(|known| known.get(cluster));
+        if old == Some(&description) {
+            return;
+        }
+        let size = |help: &str| ENTRY + name.len() + cluster.len() + help.len();
+        let before = old.map_or(0, |old| size(&old.help));
+        let after = size(&description.help);
+        if after > before && !self.texts.take(cluster, after - before) {
+            return;
+        }
+        self.texts.give_back(cluster, before.saturating_sub(after));
+        let all = self.descriptions.entry(name).or_default();
+        all.insert(cluster.to_string(), description);
+        self.is_changed = true;
+    }
 }
 
 struct Frozen {
@@ -498,14 +539,58 @@ fn may_match(matchers: &Matchers, name: &str) -> bool {
     matchers.all(|matcher| matcher.name != "__name__" || matcher.is_match(name))
 }
 
+/// Older versions did not know from where a description came.
+fn read_descriptions(text: &str) -> Result<Descriptions> {
+    if let Ok(descriptions) = serde_json::from_str(text) {
+        return Ok(descriptions);
+    }
+    let old: BTreeMap<String, Description> = serde_json::from_str(text)?;
+    let old = old.into_iter();
+    let old = old.map(|(name, description)| (name, BTreeMap::from([(String::new(), description)])));
+    Ok(old.collect())
+}
+
 impl Metrics {
-    pub async fn open(org: &str, files: Files) -> Result<Self> {
+    /// The budgets are those for tables and for descriptions.
+    pub async fn open(
+        org: &str,
+        files: Files,
+        budget: &Arc<Budget>,
+        texts: &Arc<Budget>,
+    ) -> Result<Self> {
         let table = Table::open(files).await?;
         let descriptions = table.metadata(DESCRIPTIONS);
-        let state = State {
-            descriptions: serde_json::from_str(descriptions.as_deref().unwrap_or("{}"))?,
-            ..State::default()
+        let descriptions = read_descriptions(descriptions.as_deref().unwrap_or("{}"))?;
+        let charges = table.metadata(CHARGES);
+        let charges: BTreeMap<String, usize> =
+            serde_json::from_str(charges.as_deref().unwrap_or("{}"))?;
+        let mut state = State {
+            active: Series::new(),
+            active_bytes: 0,
+            frozen: None,
+            descriptions: BTreeMap::new(),
+            is_changed: false,
+            texts: Charges::new(texts),
+            charges: Charges::new(budget),
         };
+        if charges.is_empty() && !table.is_new() {
+            // of an older version, which did not say who needs it
+            state.charges.add("", STREAM);
+        }
+        for (cluster, bytes) in charges {
+            state.charges.add(&cluster, bytes);
+        }
+        // an older version had no limits
+        for (name, all) in descriptions
+            .into_iter()
+            .filter(|(name, _)| name.len() <= MAX_NAME)
+        {
+            for (cluster, mut description) in all {
+                description.help = shorten(&description.help);
+                state.describe(&cluster, name.clone(), description);
+            }
+        }
+        state.is_changed = false;
         Ok(Self {
             org: org.to_string(),
             table,
@@ -515,9 +600,11 @@ impl Metrics {
     }
 
     /// Makes samples visible that are in the write-ahead log. Returns their size in memory.
-    pub fn apply(&self, chunk: Chunk) -> usize {
+    pub fn apply(&self, cluster: &str, chunk: Chunk) -> usize {
         let mut state = self.state.write().unwrap();
-        state.descriptions.extend(chunk.descriptions);
+        for (name, description) in chunk.descriptions {
+            state.describe(cluster, name, description);
+        }
         let mut bytes = 0;
         for (key, samples) in chunk.series {
             bytes += add(&mut state.active, key, samples);
@@ -526,14 +613,37 @@ impl Metrics {
         bytes
     }
 
-    pub fn descriptions(&self) -> BTreeMap<String, Description> {
-        self.state.read().unwrap().descriptions.clone()
+    /// The different ones of each metric, with that of the main login first.
+    pub fn descriptions(&self) -> BTreeMap<String, Vec<Description>> {
+        let state = self.state.read().unwrap();
+        let descriptions = state.descriptions.iter().map(|(name, all)| {
+            let mut different: Vec<Description> = vec![];
+            for description in all.values() {
+                if !different.contains(description) {
+                    different.push(description.clone());
+                }
+            }
+            (name.clone(), different)
+        });
+        descriptions.collect()
+    }
+
+    /// What the table takes of the budget.
+    pub fn with_charges<T>(&self, f: impl FnOnce(&mut Charges) -> T) -> T {
+        f(&mut self.state.write().unwrap().charges)
+    }
+
+    /// Whether nothing is left of it.
+    pub fn is_empty(&self) -> bool {
+        let state = self.state.read().unwrap();
+        state.active.is_empty() && state.frozen.is_none() && self.table.is_empty()
     }
 
     pub fn freeze(&self, through: u64) {
         let mut state = self.state.write().unwrap();
-        if !state.active.is_empty() {
+        if !state.active.is_empty() || state.is_changed {
             assert!(state.frozen.is_none(), "the last flush has not finished");
+            state.is_changed = false;
             state.frozen = Some(Frozen {
                 series: Arc::new(std::mem::take(&mut state.active)),
                 bytes: std::mem::take(&mut state.active_bytes),
@@ -545,7 +655,7 @@ impl Metrics {
     /// Writes the frozen samples to a segment, and returns how many bytes of memory that frees.
     /// After an error it can be called again.
     pub async fn flush(&self) -> Result<usize> {
-        let (series, bytes, through, descriptions) = {
+        let (series, bytes, through, descriptions, charges) = {
             let state = self.state.read().unwrap();
             let Some(frozen) = &state.frozen else {
                 return Ok(0);
@@ -556,24 +666,29 @@ impl Metrics {
                 frozen.bytes,
                 frozen.through,
                 descriptions,
+                serde_json::to_string(state.charges.bytes())?,
             )
         };
         let written = self.written.lock().unwrap().take();
         let segment = match written {
-            Some(segment) => segment,
+            Some(segment) => Some(segment),
+            None if series.is_empty() => None,
             None => {
                 let mut series: Vec<_> = series.iter().map(|(k, s)| (k, s.clone())).collect();
-                Arc::new(self.write(&mut series, bytes as u64, now()).await?)
+                Some(Arc::new(
+                    self.write(&mut series, bytes as u64, now()).await?,
+                ))
             }
         };
         let metadata = [
             Table::flushed_entry(through),
             (DESCRIPTIONS.to_string(), descriptions),
+            (CHARGES.to_string(), charges),
         ];
         let change = Change {
             schema: self.schema()?,
             remove: vec![],
-            add: Some(segment.clone()),
+            add: segment.clone(),
             metadata: HashMap::from(metadata),
         };
         match self.table.commit(change).await {
@@ -584,7 +699,7 @@ impl Metrics {
                 Ok(bytes)
             }
             Err(error) => {
-                *self.written.lock().unwrap() = Some(segment);
+                *self.written.lock().unwrap() = segment;
                 Err(error)
             }
         }
@@ -828,6 +943,17 @@ impl Chunk {
     }
 }
 
+#[cfg(test)]
+impl Chunk {
+    pub fn describe_for_test(mut self, name: &str, help: &str) -> Self {
+        let kind = "Gauge".to_string();
+        let help = help.to_string();
+        let description = Description { kind, help };
+        self.descriptions.push((name.to_string(), description));
+        self
+    }
+}
+
 /// The body that a client would send.
 #[cfg(test)]
 pub fn encode_for_test(chunk: &Chunk) -> Vec<u8> {
@@ -846,9 +972,15 @@ pub fn encode_for_test(chunk: &Chunk) -> Vec<u8> {
             samples: samples.collect(),
         }
     });
+    let descriptions = chunk.descriptions.iter();
+    let metadata = descriptions.map(|(name, description)| proto::Metadata {
+        kind: KINDS.iter().position(|k| *k == description.kind).unwrap() as i32,
+        name: name.clone(),
+        help: description.help.clone(),
+    });
     let request = proto::WriteRequest {
         timeseries: timeseries.collect(),
-        metadata: vec![],
+        metadata: metadata.collect(),
     };
     let mut encoder = snap::raw::Encoder::new();
     encoder.compress_vec(&request.encode_to_vec()).unwrap()

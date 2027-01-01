@@ -45,7 +45,7 @@ use tower_http::decompression::RequestDecompressionLayer;
 use crate::{
     clusters::{self, Clusters},
     config::{Config, GATEWAY},
-    engine::{Data, Engine, Kept, clean_name, now},
+    engine::{Data, Engine, Kept, Unwritten, clean_name, now},
     logins::{Attempts, Ended},
     metrics::{self, Labels, Metrics, Summary},
     promql::{self, Output, Series},
@@ -646,7 +646,7 @@ async fn write(
     data: Data,
     reserved: Reserved,
 ) -> Result<Kept, Failure> {
-    let (app, org) = (app.clone(), clean_name(org));
+    let (app, org, login) = (app.clone(), clean_name(org), login.clone());
     let bytes = data.size();
     // others of the cluster may have used it up since this request began
     let quota = app.quotas.clone().zip(login.cluster().map(str::to_string));
@@ -658,15 +658,20 @@ async fn write(
     }
     // it goes on without the client, which must not get around the limits by hanging up
     let writing = tokio::spawn(async move {
-        let result = app.engine.write(org, data).await;
+        let cluster = login.cluster().unwrap_or_default();
+        let result = app.engine.write(cluster, org, data).await;
         if let Some((quotas, cluster)) = quota.filter(|_| result.is_err()) {
             quotas.give_back(&cluster, bytes);
         }
         drop(reserved);
         result
     });
-    let result = writing.await.unwrap_or_else(|e| Err(e.to_string()));
-    result.map_err(|e| Failure(StatusCode::SERVICE_UNAVAILABLE, e))
+    let result = writing.await;
+    let result = result.unwrap_or_else(|e| Err(Unwritten::Failed(e.to_string())));
+    result.map_err(|e| match e {
+        Unwritten::Full(message) => Failure(StatusCode::TOO_MANY_REQUESTS, message),
+        Unwritten::Failed(message) => Failure(StatusCode::SERVICE_UNAVAILABLE, message),
+    })
 }
 
 #[derive(Deserialize)]
@@ -744,7 +749,7 @@ async fn metric_streams(app: &App, org: &str) -> Result<Vec<Value>, Failure> {
         let names = names
             .iter()
             .map(|name| json!({ "name": name, "type": "Utf8" }));
-        let description = descriptions.get(name);
+        let description = descriptions.get(name).and_then(|all| all.first());
         json!({
             "name": name,
             "stream_type": "metrics",
@@ -1016,16 +1021,13 @@ async fn metadata(State(app): State<App>, Path(org): Path<String>) -> Json<Value
         .metrics(&org)
         .as_deref()
         .map(Metrics::descriptions);
-    let descriptions = descriptions
-        .into_iter()
-        .flatten()
-        .map(|(name, description)| {
+    let descriptions = descriptions.into_iter().flatten().map(|(name, all)| {
+        let all = all.iter().map(|description| {
             let kind = description.kind.to_lowercase();
-            (
-                name,
-                json!([{ "type": kind, "help": description.help, "unit": "" }]),
-            )
+            json!({ "type": kind, "help": description.help, "unit": "" })
         });
+        (name, Value::Array(all.collect()))
+    });
     success(descriptions.collect())
 }
 

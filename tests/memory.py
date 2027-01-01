@@ -103,9 +103,9 @@ class Server:
         files = os.scandir(self.dir + "/data/wal")
         return sum(file.stat().st_size for file in files)
 
-    def wait_for_flush(self):
-        end = time.time() + 60
-        while self.log_size() > 4096:
+    def wait_for_flush(self, left=4096):
+        end = time.time() + 30
+        while self.log_size() > left:
             self.check()
             if time.time() > end:
                 fail(f"The log still has {self.log_size()} bytes")
@@ -154,6 +154,70 @@ def words(server):
     check_logs(server, [{"log": line} for line in lines], "aaaa", 1)
 
 
+def streams(server):
+    """Each stream and each name of a field is new."""
+    statuses = []
+
+    def write(first):
+        for n in range(first, 800, 4):
+            record = {f"{n}-{field}-{'x' * 200}": 1 for field in range(1000)}
+            statuses.append(server.write([record], f"s{n}"))
+
+    threads = [threading.Thread(target=write, args=[first]) for first in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if set(statuses) - {200, 429, 503} or 429 not in statuses:
+        fail(f"The statuses of the writes are {set(statuses)}")
+    server.crash()
+    status = server.write([{"log": "mine"}], "mine", OTHER)
+    if status != 200:
+        fail(f"The status of a write of another cluster is {status}")
+    server.wait_for_flush(1 << 20)
+    server.crash()
+
+
+def number(value):
+    """A number in the format of Protocol Buffers and snappy."""
+    data = b""
+    while value > 127:
+        data, value = data + bytes([value & 127 | 128]), value >> 7
+    return data + bytes([value])
+
+
+def field(tag, data):
+    return number(tag << 3 | 2) + number(len(data)) + data
+
+
+def snappy(data):
+    parts = [data[start : start + 65536] for start in range(0, len(data), 65536)]
+    literals = [b"\xf4" + (len(part) - 1).to_bytes(2, "little") + part for part in parts]
+    return number(len(data)) + b"".join(literals)
+
+
+def descriptions(server):
+    """Requests without samples, with long descriptions and with very many."""
+
+    def write(auth, pairs):
+        body = b"".join(field(3, field(2, name) + field(4, text)) for name, text in pairs)
+        path = "/api/default/prometheus/api/v1/write"
+        status = server.call("POST", path, snappy(body), auth)[0]
+        if status not in (204, 503):
+            fail(f"The status of a write is {status}")
+
+    write(OTHER, [(b"up", b"mine")])
+    for n in range(8):
+        write(CLUSTER, [(b"long%d_%d" % (n, m), b"x" * 3_000_000) for m in range(5)])
+        write(CLUSTER, [(b"many%d_%d" % (n, m), b"%d" % m) for m in range(100_000)])
+    write(CLUSTER, [(b"up", b"not mine")])
+    server.crash()
+    # the server waits for so much before a flush
+    server.wait_for_flush(16 << 20)
+    if b'"mine"' not in server.call("GET", "/api/default/prometheus/api/v1/metadata")[1]:
+        fail("The description of another cluster is gone")
+
+
 def text(server):
     """Each word is in the same record."""
     words = list(map("".join, itertools.product(LETTERS, repeat=4)))
@@ -162,7 +226,7 @@ def text(server):
     check_logs(server, [record], "zzzzho", 1)
 
 
-TESTS = [empty, days, words, text]
+TESTS = [empty, days, words, text, streams, descriptions]
 names = sys.argv[2:]
 
 

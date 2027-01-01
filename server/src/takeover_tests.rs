@@ -222,15 +222,13 @@ async fn work(server: Arc<Server>, random: Arc<Random>, shared: Arc<Shared>) {
         let (chunk, _) = record::parse(log(n).to_string().as_bytes(), now(), None).unwrap();
         let stream = "s".to_string();
         let data = Data::Logs { stream, chunk };
-        if engine.write("o".into(), data).await.is_ok() {
+        if engine.write("", "o".into(), data).await.is_ok() {
             shared.saved.lock().unwrap().insert(n);
         }
         if random.below(4) == 0 {
             let _ = engine.flush(&mut frozen).await;
             let _ = engine.tidy().await;
-            let _ = engine
-                .save_once(engine.config.remote.as_ref().unwrap())
-                .await;
+            let _ = engine.save_once().await;
         }
     }
 }
@@ -305,16 +303,16 @@ async fn a_new_disk_has_everything_and_the_log_shrinks() {
     let stream = "s".to_string();
     let refused = old
         .engine
-        .write("o".into(), Data::Logs { stream, chunk })
+        .write("", "o".into(), Data::Logs { stream, chunk })
         .await;
-    assert!(refused.err().unwrap().contains("taken over"));
+    assert!(matches!(refused, Err(Unwritten::Failed(e)) if e.contains("taken over")));
     old.engine.lost().await;
     old.engine.flush(&mut None).await.unwrap();
-    assert!(old.engine.save_once(&remote).await.is_err());
+    assert!(old.engine.save_once().await.is_err());
 
     new.engine.flush(&mut None).await.unwrap();
     assert!(!remote.names("wal").await.unwrap().is_empty());
-    new.engine.save_once(&remote).await.unwrap();
+    new.engine.save_once().await.unwrap();
     // one is that of the old server
     assert!(remote.names("wal").await.unwrap().len() <= 1);
     write(&new.engine, json!([log(20)])).await;
@@ -328,7 +326,6 @@ async fn a_late_list_of_an_old_server_changes_nothing() {
     let bucket = Arc::new(InMemory::new());
     let random = Arc::new(Random(Mutex::new(1)));
     let old = start(&bucket, &random, false).await;
-    let remote = old.engine.config.remote.clone().unwrap();
     write(&old.engine, json!([log(0)])).await;
     old.engine.flush(&mut None).await.unwrap();
 
@@ -336,7 +333,7 @@ async fn a_late_list_of_an_old_server_changes_nothing() {
     for n in 1..3 {
         write(&new.engine, json!([log(n)])).await;
         new.engine.flush(&mut None).await.unwrap();
-        new.engine.save_once(&remote).await.unwrap();
+        new.engine.save_once().await.unwrap();
     }
     // as if the old server had made its last check before all this
     let table = &old.engine.log_stream("o", "s").unwrap().table;

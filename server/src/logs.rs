@@ -16,7 +16,7 @@
 //! One log stream: records in memory, which the write-ahead log protects, and a Lance table.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ops::Range,
     sync::{Arc, Mutex, RwLock},
 };
@@ -25,8 +25,10 @@ use arrow_array::{RecordBatch, new_null_array};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Result, datatypes::Schema};
+use serde::{Deserialize, Serialize};
 
 use crate::{
+    budget::{Budget, Charges, STREAM},
     engine::now,
     files::{BATCH_ROWS, Files},
     index::{self, Words},
@@ -42,6 +44,7 @@ use crate::{
 const MAX_FIELDS: usize = 200;
 const MAX_NAMES: usize = 1000;
 const EXTRA_FIELDS: &str = "edge.extra_fields";
+const NAMES: &str = "edge.names";
 /// Reading all rows of a smaller segment takes less time than opening an index.
 const MIN_INDEXED: u64 = 1 << 20;
 const BATCH_BYTES: usize = 8 << 20;
@@ -52,7 +55,15 @@ const TEXT_PART: usize = 256 << 10;
 
 pub type Chunks = Arc<Vec<Arc<Chunk>>>;
 
-#[derive(Default)]
+/// What the table keeps about the names of its fields.
+#[derive(Default, Deserialize, Serialize)]
+struct Names {
+    /// Whether there are others that had no room.
+    has_more: bool,
+    /// The room that they take, by cluster.
+    bytes: BTreeMap<String, usize>,
+}
+
 struct State {
     active: Chunks,
     /// On its way to a segment, with the last file of the log that has any of it.
@@ -60,6 +71,9 @@ struct State {
     fields: Arc<Fields>,
     /// Names of fields that have no column.
     extra: BTreeSet<String>,
+    /// Whether there are others that had no room.
+    has_more: bool,
+    charges: Charges,
 }
 
 /// Whether it looks like `trace:id` or `app.kubernetes.io/name`, and not like an address or a path.
@@ -75,9 +89,36 @@ fn is_key(name: &str) -> bool {
     }
 }
 
+/// About what the field needs in the memory if it has a column.
+fn column_size(name: &str) -> usize {
+    800 + 4 * name.len()
+}
+
+/// The same without a column.
+fn name_size(name: &str) -> usize {
+    100 + 2 * name.len()
+}
+
 impl State {
     fn has_field(&self, name: &str) -> bool {
         self.fields.iter().any(|(field, _)| field == name) || self.extra.contains(name)
+    }
+
+    fn knows_all(&self) -> bool {
+        self.extra.len() < MAX_NAMES && !self.has_more
+    }
+
+    fn add_field(&mut self, cluster: &str, name: &str, kind: Kind) {
+        if self.has_field(name) {
+            return;
+        }
+        if self.fields.len() < MAX_FIELDS && self.charges.take(cluster, column_size(name)) {
+            Arc::make_mut(&mut self.fields).push((name.to_string(), kind));
+        } else if self.extra.len() < MAX_NAMES && self.charges.take(cluster, name_size(name)) {
+            self.extra.insert(name.to_string());
+        } else {
+            self.has_more = true;
+        }
     }
 }
 
@@ -166,7 +207,7 @@ fn add_index(
 }
 
 impl Logs {
-    pub async fn open(org: &str, name: &str, files: Files) -> Result<Self> {
+    pub async fn open(org: &str, name: &str, files: Files, budget: &Arc<Budget>) -> Result<Self> {
         let table = Table::open(files).await?;
         let mut fields = vec![];
         for field in table.schema().iter().flat_map(|schema| &schema.fields) {
@@ -175,10 +216,37 @@ impl Logs {
             fields.extend(kind.map(|kind| (field.name.clone(), kind)));
         }
         let extra = table.metadata(EXTRA_FIELDS);
+        let mut extra: BTreeSet<String> = serde_json::from_str(extra.as_deref().unwrap_or("[]"))?;
+        let mut charges = Charges::new(budget);
+        let mut has_more = false;
+        match table.metadata(NAMES) {
+            Some(names) => {
+                let names: Names = serde_json::from_str(&names)?;
+                has_more = names.has_more;
+                for (cluster, bytes) in &names.bytes {
+                    charges.add(cluster, *bytes);
+                }
+            }
+            // an older version had no limit, and did not say from where the names came
+            None if !table.is_new() => {
+                let columns = fields.iter().map(|(name, _)| column_size(name));
+                charges.add("", STREAM + columns.sum::<usize>());
+                extra.retain(|name| {
+                    charges.take("", name_size(name)) || {
+                        has_more = true;
+                        false
+                    }
+                });
+            }
+            None => {}
+        }
         let state = State {
+            active: Chunks::default(),
+            frozen: None,
             fields: Arc::new(fields),
-            extra: serde_json::from_str(extra.as_deref().unwrap_or("[]"))?,
-            ..State::default()
+            extra,
+            has_more,
+            charges,
         };
         Ok(Self {
             org: org.to_string(),
@@ -189,22 +257,25 @@ impl Logs {
         })
     }
 
+    /// What the stream takes of the budget.
+    pub fn with_charges<T>(&self, f: impl FnOnce(&mut Charges) -> T) -> T {
+        f(&mut self.state.write().unwrap().charges)
+    }
+
+    /// Whether nothing is left of it.
+    pub fn is_empty(&self) -> bool {
+        let state = self.state.read().unwrap();
+        state.active.is_empty() && state.frozen.is_none() && self.table.is_empty()
+    }
+
     /// Makes records visible that are in the write-ahead log.
-    pub fn apply(&self, chunk: Chunk) {
+    pub fn apply(&self, cluster: &str, chunk: Chunk) {
         let mut state = self.state.write().unwrap();
-        let state = &mut *state;
         for (name, kind) in &chunk.fields {
             if state.fields.len() >= MAX_FIELDS && state.extra.len() >= MAX_NAMES {
                 break;
             }
-            if state.fields.iter().any(|(known, _)| known == name) {
-                continue;
-            }
-            if state.fields.len() < MAX_FIELDS {
-                Arc::make_mut(&mut state.fields).push((name.clone(), *kind));
-            } else if state.extra.len() < MAX_NAMES {
-                state.extra.insert(name.clone());
-            }
+            state.add_field(cluster, name, *kind);
         }
         Arc::make_mut(&mut state.active).push(Arc::new(chunk));
     }
@@ -227,7 +298,7 @@ impl Logs {
     /// Whether no record has the field. Beyond so many names, the server does not know it.
     pub fn is_missing(&self, name: &str) -> bool {
         let state = self.state.read().unwrap();
-        !state.has_field(name) && state.extra.len() < MAX_NAMES
+        !state.has_field(name) && state.knows_all()
     }
 
     /// The name of the field here, which may have been changed since the client sent it.
@@ -236,7 +307,7 @@ impl Logs {
         let mut names = [name.to_string(), clean_field(name)].into_iter();
         let known = names.find(|name| state.has_field(name));
         // with too many names to know them all, it may be one if it looks like one
-        let may_be = state.extra.len() >= MAX_NAMES && is_key(name);
+        let may_be = !state.knows_all() && is_key(name);
         known.or_else(|| may_be.then(|| clean_field(name)))
     }
 
@@ -267,13 +338,18 @@ impl Logs {
     /// Writes the frozen records to a segment, and returns how many bytes of memory that frees.
     /// After an error it can be called again.
     pub async fn flush(&self) -> Result<usize> {
-        let (chunks, through, fields, extra) = {
+        let (chunks, through, fields, extra, names) = {
             let state = self.state.read().unwrap();
             let Some((chunks, through)) = &state.frozen else {
                 return Ok(0);
             };
             let extra = serde_json::to_string(&state.extra)?;
-            (chunks.clone(), *through, state.fields.clone(), extra)
+            let names = Names {
+                has_more: state.has_more,
+                bytes: state.charges.bytes().clone().into_iter().collect(),
+            };
+            let names = serde_json::to_string(&names)?;
+            (chunks.clone(), *through, state.fields.clone(), extra, names)
         };
         let bytes = chunks.iter().map(|chunk| chunk.bytes).sum();
         let schema = self.schema(&fields)?;
@@ -285,6 +361,7 @@ impl Logs {
         let metadata = [
             Table::flushed_entry(through),
             (EXTRA_FIELDS.to_string(), extra),
+            (NAMES.to_string(), names),
         ];
         let change = Change {
             schema,

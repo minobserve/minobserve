@@ -42,6 +42,7 @@ use minobserve_core::{
 use tokio::sync::{Notify, oneshot};
 
 use crate::{
+    budget::{Budget, Charges, STREAM},
     config::Config,
     files::Files,
     logs::Logs,
@@ -63,6 +64,12 @@ const LOGS: u8 = 1;
 const METRICS: u8 = 2;
 /// A bit set on the kind of a record whose body is compressed.
 const COMPRESSED: u8 = 128;
+/// A bit set on the kind of a record with the name of its cluster.
+const MARKED: u8 = 64;
+/// What the names of streams and fields can take, of one cluster and of all.
+const MAX_NAMES: (usize, usize) = (8 << 20, 64 << 20);
+/// The same for the descriptions of metrics.
+const MAX_TEXTS: (usize, usize) = (1 << 20, 8 << 20);
 
 pub enum Data {
     Logs {
@@ -84,6 +91,29 @@ impl Data {
             Self::Metrics { chunk, .. } => chunk.bytes,
         }
     }
+}
+
+/// Why a write is not safe. It can be sent again.
+#[derive(Debug)]
+pub enum Unwritten {
+    /// It needs a new stream, and there is no room for one.
+    Full(String),
+    Failed(String),
+}
+
+impl From<String> for Unwritten {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+/// Who wants to write into a stream that may be new.
+#[derive(Clone, Copy)]
+struct Writer<'a> {
+    /// Empty for the main login.
+    cluster: &'a str,
+    /// Whether the records are in the log already, and so cannot be refused any more.
+    is_logged: bool,
 }
 
 /// Shows that a write is safe, and where.
@@ -141,6 +171,7 @@ impl Log {
 }
 
 struct Write {
+    cluster: String,
     org: String,
     data: Data,
     record: Vec<u8>,
@@ -168,6 +199,8 @@ enum Message {
     Write(Box<Write>),
     /// Asks for the number of the last file of the log that goes with the frozen records.
     Freeze(oneshot::Sender<u64>),
+    /// Forgets those of the streams that still have no records.
+    Remove(Vec<Store>, oneshot::Sender<()>),
     /// Deletes the files of the log up to this number, and returns the names of those on S3.
     Delete(
         u64,
@@ -193,6 +226,13 @@ impl Store {
         match self {
             Self::Logs(logs) => format!("the log stream {}/{}", logs.org, logs.name),
             Self::Metrics(metrics) => format!("the metrics of {}", metrics.org),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Logs(logs) => logs.is_empty(),
+            Self::Metrics(metrics) => metrics.is_empty(),
         }
     }
 
@@ -226,6 +266,10 @@ pub struct Engine {
     cache: Arc<LanceCache>,
     logs: RwLock<LogsMap>,
     metrics: RwLock<BTreeMap<String, Arc<Metrics>>>,
+    names: Arc<Budget>,
+    texts: Arc<Budget>,
+    /// Held while a stream comes or goes.
+    opening: tokio::sync::Mutex<()>,
     sender: mpsc::Sender<Message>,
     /// The bytes of the records that are in no segment yet, with those that wait for the log.
     memory: Arc<AtomicUsize>,
@@ -243,6 +287,18 @@ pub struct Engine {
     /// Files of the log that S3 no longer needs.
     unused: Mutex<Vec<String>>,
     _lock: File,
+}
+
+/// Takes the room that a new stream needs, if the writer may have it.
+fn has_room(charges: &mut Charges, writer: Option<Writer>) -> bool {
+    match writer {
+        None => false,
+        Some(writer) if writer.is_logged => {
+            charges.add(writer.cluster, STREAM);
+            true
+        }
+        Some(writer) => charges.take(writer.cluster, STREAM),
+    }
 }
 
 /// A directory name for any text.
@@ -319,7 +375,7 @@ fn subdirs(dir: &Path) -> io::Result<Vec<String>> {
 }
 
 impl Write {
-    fn encode(org: &str, data: &Data) -> io::Result<Vec<u8>> {
+    fn encode(cluster: &str, org: &str, data: &Data) -> io::Result<Vec<u8>> {
         let (mut kind, stream, mut body) = match data {
             Data::Logs { stream, chunk } => (LOGS, stream.as_str(), chunk.encode()),
             Data::Metrics { body, .. } => (METRICS, "", body.clone()),
@@ -328,20 +384,34 @@ impl Write {
             body = zstd::encode_all(&*body, 1)?;
             kind |= COMPRESSED;
         }
-        let names = [kind, org.len() as u8, stream.len() as u8];
-        Ok([&names, org.as_bytes(), stream.as_bytes(), &body].concat())
+        let (mut mark, mut names) = (vec![], [kind, org.len() as u8, stream.len() as u8]);
+        if !cluster.is_empty() {
+            names[0] |= MARKED;
+            mark.push(cluster.len() as u8);
+            mark.extend_from_slice(cluster.as_bytes());
+        }
+        Ok([&names, org.as_bytes(), stream.as_bytes(), &mark, &body].concat())
     }
 
-    fn decode(record: &[u8]) -> Option<(String, Data)> {
+    /// The cluster, the organization, and the records.
+    fn decode(record: &[u8]) -> Option<(String, String, Data)> {
         let ([kind, org, stream], rest) = record.split_first_chunk()?;
         let (org, rest) = rest.split_at_checked(*org as usize)?;
-        let (stream, body) = rest.split_at_checked(*stream as usize)?;
+        let (stream, rest) = rest.split_at_checked(*stream as usize)?;
+        let (cluster, body) = match kind & MARKED {
+            // of the main login, or of an older version
+            0 => (&[][..], rest),
+            _ => {
+                let (length, rest) = rest.split_first()?;
+                rest.split_at_checked(*length as usize)?
+            }
+        };
         let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).ok();
         let body = match kind & COMPRESSED {
             0 => body.to_vec(),
             _ => zstd::decode_all(body).ok()?,
         };
-        let data = match kind & !COMPRESSED {
+        let data = match kind & !(COMPRESSED | MARKED) {
             LOGS => Data::Logs {
                 stream: text(stream)?,
                 chunk: record::Chunk::decode(&body)?,
@@ -352,7 +422,7 @@ impl Write {
             },
             _ => return None,
         };
-        Some((text(org)?, data))
+        Some((text(cluster)?, text(org)?, data))
     }
 }
 
@@ -386,6 +456,9 @@ impl Engine {
             max_disk,
             logs: RwLock::default(),
             metrics: RwLock::default(),
+            names: Budget::new(MAX_NAMES.0, MAX_NAMES.1),
+            texts: Budget::new(MAX_TEXTS.0, MAX_TEXTS.1),
+            opening: tokio::sync::Mutex::default(),
             sender,
             memory: Arc::default(),
             wal_bytes: AtomicU64::new(0),
@@ -418,58 +491,108 @@ impl Engine {
         Files::new(dir, remote, self.cache.clone()).await
     }
 
-    async fn open_logs(&self, org: &str, stream: &str) -> Result<Arc<Logs>> {
+    /// Returns nothing if the stream is new and has no room. Without a writer, none is made.
+    async fn open_logs(
+        &self,
+        org: &str,
+        stream: &str,
+        writer: Option<Writer<'_>>,
+    ) -> Result<Option<Arc<Logs>>> {
         let key = (org.to_string(), stream.to_string());
-        if let Some(logs) = self.logs.read().unwrap().get(&key) {
-            return Ok(logs.clone());
+        let find = || self.logs.read().unwrap().get(&key).cloned();
+        if let Some(logs) = find() {
+            return Ok(Some(logs));
+        }
+        let _opening = self.opening.lock().await;
+        if let Some(logs) = find() {
+            return Ok(Some(logs));
         }
         let files = self.files(&["logs", org, stream]).await?;
-        let logs = Logs::open(org, stream, files).await?;
-        let mut all = self.logs.write().unwrap();
-        Ok(all.entry(key).or_insert(Arc::new(logs)).clone())
+        let logs = Arc::new(Logs::open(org, stream, files, &self.names).await?);
+        if logs.table.is_new() && !logs.with_charges(|charges| has_room(charges, writer)) {
+            return Ok(None);
+        }
+        self.logs.write().unwrap().insert(key, logs.clone());
+        Ok(Some(logs))
     }
 
-    async fn open_metrics(&self, org: &str) -> Result<Arc<Metrics>> {
-        if let Some(metrics) = self.metrics.read().unwrap().get(org) {
-            return Ok(metrics.clone());
+    async fn open_metrics(
+        &self,
+        org: &str,
+        writer: Option<Writer<'_>>,
+    ) -> Result<Option<Arc<Metrics>>> {
+        let find = || self.metrics.read().unwrap().get(org).cloned();
+        if let Some(metrics) = find() {
+            return Ok(Some(metrics));
+        }
+        let _opening = self.opening.lock().await;
+        if let Some(metrics) = find() {
+            return Ok(Some(metrics));
         }
         let files = self.files(&["metrics", org]).await?;
-        let metrics = Metrics::open(org, files).await?;
+        let metrics = Metrics::open(org, files, &self.names, &self.texts).await?;
+        let metrics = Arc::new(metrics);
+        if metrics.table.is_new() && !metrics.with_charges(|charges| has_room(charges, writer)) {
+            return Ok(None);
+        }
         let mut all = self.metrics.write().unwrap();
-        Ok(all
-            .entry(org.to_string())
-            .or_insert(Arc::new(metrics))
-            .clone())
+        all.insert(org.to_string(), metrics.clone());
+        Ok(Some(metrics))
     }
 
     async fn open_tables(&self) -> Result<()> {
         let dir = self.config.data_dir.join("logs");
         for org in subdirs(&dir)? {
             for stream in subdirs(&dir.join(&org))? {
-                self.open_logs(&org, &stream).await?;
+                self.open_logs(&org, &stream, None).await?;
             }
         }
         for org in subdirs(&self.config.data_dir.join("metrics"))? {
-            self.open_metrics(&org).await?;
+            self.open_metrics(&org, None).await?;
         }
         Ok(())
     }
 
-    async fn open_store(&self, org: &str, data: &Data) -> Result<Store> {
+    async fn open_store(
+        &self,
+        writer: Writer<'_>,
+        org: &str,
+        data: &Data,
+    ) -> Result<Option<Store>> {
         Ok(match data {
-            Data::Logs { stream, .. } => Store::Logs(self.open_logs(org, stream).await?),
-            Data::Metrics { .. } => Store::Metrics(self.open_metrics(org).await?),
+            Data::Logs { stream, .. } => {
+                let logs = self.open_logs(org, stream, Some(writer)).await?;
+                logs.map(Store::Logs)
+            }
+            Data::Metrics { .. } => {
+                let metrics = self.open_metrics(org, Some(writer)).await?;
+                metrics.map(Store::Metrics)
+            }
         })
     }
 
-    fn apply(store: &Store, data: Data) -> usize {
+    fn find_store(&self, org: &str, data: &Data) -> Option<Store> {
+        match data {
+            Data::Logs { stream, .. } => {
+                let logs = self.logs.read().unwrap();
+                let logs = logs.get(&(org.to_string(), stream.clone())).cloned();
+                logs.map(Store::Logs)
+            }
+            Data::Metrics { .. } => {
+                let metrics = self.metrics.read().unwrap();
+                metrics.get(org).cloned().map(Store::Metrics)
+            }
+        }
+    }
+
+    fn apply(store: &Store, cluster: &str, data: Data) -> usize {
         match (store, data) {
             (Store::Logs(logs), Data::Logs { chunk, .. }) => {
                 let bytes = chunk.bytes;
-                logs.apply(chunk);
+                logs.apply(cluster, chunk);
                 bytes
             }
-            (Store::Metrics(metrics), Data::Metrics { chunk, .. }) => metrics.apply(chunk),
+            (Store::Metrics(metrics), Data::Metrics { chunk, .. }) => metrics.apply(cluster, chunk),
             _ => unreachable!("the store was opened for this data"),
         }
     }
@@ -486,12 +609,17 @@ impl Engine {
 
     async fn replay_records(&mut self, number: u64, records: Vec<Vec<u8>>) -> Result<()> {
         for record in records {
-            let Some((org, data)) = Write::decode(&record) else {
+            let Some((cluster, org, data)) = Write::decode(&record) else {
                 return Err(io::Error::other("A record of the log is not readable").into());
             };
-            let store = self.open_store(&org, &data).await?;
+            let writer = Writer {
+                cluster: &cluster,
+                is_logged: true,
+            };
+            let store = self.open_store(writer, &org, &data).await?;
+            let store = store.expect("always has room for what is in the log");
             if number > store.table().flushed() {
-                let bytes = Self::apply(&store, data);
+                let bytes = Self::apply(&store, &cluster, data);
                 self.memory.fetch_add(bytes, Ordering::Relaxed);
             }
         }
@@ -535,11 +663,22 @@ impl Engine {
             .collect()
     }
 
-    /// Returns once the data is durable. After an error the client has to send it again.
-    pub async fn write(&self, org: String, data: Data) -> std::result::Result<Kept, String> {
-        let result = self.try_write(org, data).await;
-        let error = result.as_ref().err().cloned();
-        *self.write_error.lock().unwrap() = error;
+    /// Returns once the data is durable. After an error the client has to send it again. The main
+    /// login has no cluster.
+    pub async fn write(
+        &self,
+        cluster: &str,
+        org: String,
+        data: Data,
+    ) -> std::result::Result<Kept, Unwritten> {
+        let result = self.try_write(cluster.to_string(), org, data).await;
+        // a cluster with too many streams does not concern the others
+        if !matches!(result, Err(Unwritten::Full(_))) {
+            *self.write_error.lock().unwrap() = match &result {
+                Err(Unwritten::Failed(message)) => Some(message.clone()),
+                _ => None,
+            };
+        }
         result
     }
 
@@ -548,23 +687,38 @@ impl Engine {
         self.write_error.lock().unwrap().clone()
     }
 
-    async fn try_write(&self, org: String, data: Data) -> std::result::Result<Kept, String> {
+    async fn try_write(
+        &self,
+        cluster: String,
+        org: String,
+        data: Data,
+    ) -> std::result::Result<Kept, Unwritten> {
         if self.memory.load(Ordering::Relaxed) > 2 * self.config.memory_limit {
             self.wake.notify_one();
-            return Err("The records so far cannot be saved to the disk fast enough".to_string());
+            let message = "The records so far cannot be saved to the disk fast enough";
+            return Err(message.to_string().into());
         }
         // opened here since the thread of the log cannot wait for the disk
-        let opened = self.open_store(&org, &data).await;
-        opened.map_err(|e| format!("The stream cannot be opened: {e}"))?;
+        let writer = Writer {
+            cluster: &cluster,
+            is_logged: false,
+        };
+        let opened = self.open_store(writer, &org, &data).await;
+        let opened = opened.map_err(|e| format!("The stream cannot be opened: {e}"))?;
+        if opened.is_none() {
+            let message = "There are too many streams or fields for another stream";
+            return Err(Unwritten::Full(message.to_string()));
+        }
         // a large one would keep other requests waiting
         let encoding = tokio::task::spawn_blocking(move || {
-            Write::encode(&org, &data).map(|record| (org, data, record))
+            Write::encode(&cluster, &org, &data).map(|record| (cluster, org, data, record))
         });
         let encoded = encoding.await.map_err(|e| e.to_string())?;
-        let (org, data, record) = encoded.map_err(|e| e.to_string())?;
+        let (cluster, org, data, record) = encoded.map_err(|e| e.to_string())?;
         let size = record.len();
         let (reply, result) = oneshot::channel();
         let write = Write {
+            cluster,
             org,
             data,
             record,
@@ -576,7 +730,8 @@ impl Engine {
             Ok(()) => result.await.ok(),
             Err(_) => None,
         };
-        result.unwrap_or(Err("The server stops".to_string()))
+        let result = result.unwrap_or(Err("The server stops".to_string()));
+        result.map_err(Unwritten::Failed)
     }
 
     fn write_log(&self, mut log: Log, receiver: &mpsc::Receiver<Message>) {
@@ -611,6 +766,10 @@ impl Engine {
                     }
                     let _ = reply.send(through);
                 }
+                Some(Message::Remove(stores, reply)) => {
+                    self.forget_empty(&stores);
+                    let _ = reply.send(());
+                }
                 Some(Message::Delete(through, reply)) => {
                     let result = log.delete_through(through);
                     self.wal_bytes.store(log.size(), Ordering::Relaxed);
@@ -621,7 +780,67 @@ impl Engine {
         }
     }
 
+    /// Forgets those of the streams that still have no records, and deletes their directories. No
+    /// write is on its way meanwhile, since this is the thread of the log.
+    fn forget_empty(&self, stores: &[Store]) {
+        let _opening = self.opening.blocking_lock();
+        for store in stores.iter().filter(|store| store.is_empty()) {
+            let dir = &self.config.data_dir;
+            let dir = match store {
+                Store::Logs(logs) => {
+                    let key = (logs.org.clone(), logs.name.clone());
+                    self.logs.write().unwrap().remove(&key);
+                    dir.join("logs").join(&logs.org).join(&logs.name)
+                }
+                Store::Metrics(metrics) => {
+                    self.metrics.write().unwrap().remove(&metrics.org);
+                    dir.join("metrics").join(&metrics.org)
+                }
+            };
+            if let Err(error) = fs::remove_dir_all(&dir)
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                eprintln!("An empty stream cannot be deleted: {error}");
+            }
+            // that of an organization only if it was the last
+            let _ = dir.parent().map(fs::remove_dir);
+        }
+    }
+
+    /// Removes the streams without records, such as those whose records were too old.
+    async fn remove_empty(&self) -> Result<()> {
+        let mut empty = self.stores();
+        empty.retain(Store::is_empty);
+        if empty.is_empty() {
+            return Ok(());
+        }
+        if self.config.remote.is_some() {
+            self.check_owner().await?;
+            let mut done = vec![];
+            for store in empty {
+                let table = store.table();
+                let remote = table.files.remote.as_ref().expect("set for all tables");
+                // otherwise S3 still has records of it
+                if !table.is_upload_due().await {
+                    table.delete_upload(remote).await?;
+                    done.push(store);
+                }
+            }
+            empty = done;
+        }
+        let (reply, result) = oneshot::channel();
+        let _ = self.sender.send(Message::Remove(empty, reply));
+        Ok(result.await.map_err(io::Error::other)?)
+    }
+
     fn append(&self, log: &mut Log, writes: Vec<Write>) {
+        // a stream without records can go between the start of a write and this
+        let has_store = |write: &Write| self.find_store(&write.org, &write.data).is_some();
+        let (writes, others): (Vec<Write>, Vec<Write>) = writes.into_iter().partition(has_store);
+        for write in others {
+            let message = "The stream was just removed, since it was empty";
+            let _ = write.reply.send(Err(message.to_string()));
+        }
         if writes.is_empty() {
             return;
         }
@@ -640,20 +859,9 @@ impl Engine {
         };
         self.wal_bytes.fetch_add(size as u64, Ordering::Relaxed);
         for write in writes {
-            let store = match &write.data {
-                Data::Logs { stream, .. } => {
-                    let logs = self.logs.read().unwrap();
-                    logs.get(&(write.org.clone(), stream.clone()))
-                        .cloned()
-                        .map(Store::Logs)
-                }
-                Data::Metrics { .. } => {
-                    let metrics = self.metrics.read().unwrap();
-                    metrics.get(&write.org).cloned().map(Store::Metrics)
-                }
-            };
-            let store = store.expect("opened before it was sent");
-            let bytes = Self::apply(&store, write.data);
+            let store = self.find_store(&write.org, &write.data);
+            let store = store.expect("only this thread removes one");
+            let bytes = Self::apply(&store, &write.cluster, write.data);
             self.memory.fetch_add(bytes, Ordering::Relaxed);
             let _ = write.reply.send(Ok(kept));
         }
@@ -702,9 +910,9 @@ impl Engine {
             if let Err(error) = self.tidy().await {
                 eprintln!("Old records cannot be tidied up: {error}");
             }
-            match (&self.claim, &self.config.remote) {
-                (Some(_), Some(remote)) => self.save(remote).await,
-                _ => self.upload_wake.notify_one(),
+            match &self.claim {
+                Some(_) => self.save().await,
+                None => self.upload_wake.notify_one(),
             }
         }
     }
@@ -720,7 +928,9 @@ impl Engine {
     /// Moves everything from the memory and the log to segments. After an error, `frozen` says
     /// what the next call has to finish first.
     pub async fn flush(&self, frozen: &mut Option<u64>) -> Result<()> {
-        if self.memory.load(Ordering::Relaxed) == 0 {
+        // descriptions of metrics are only in the log
+        let has_log = self.wal_bytes.load(Ordering::Relaxed) > 0;
+        if self.memory.load(Ordering::Relaxed) == 0 && !has_log {
             return Ok(());
         }
         self.enforce_limits(self.memory.load(Ordering::Relaxed) as u64 / 4)
@@ -755,9 +965,10 @@ impl Engine {
     }
 
     /// Brings the tables on S3 up to date. A log that is there too then needs less.
-    async fn save_once(&self, remote: &Remote) -> Result<u64> {
-        let sent = self.upload_all(remote).await?;
+    async fn save_once(&self) -> Result<u64> {
+        let sent = self.upload_all().await?;
         let Some(claim) = &self.claim else {
+            self.remove_empty().await?;
             return Ok(sent);
         };
         // a server that came before the upload may need the log
@@ -769,7 +980,9 @@ impl Engine {
         unused.extend(more);
         let result = claim.delete(&mut unused).await;
         *self.unused.lock().unwrap() = unused;
-        result.map(|()| sent)
+        result?;
+        self.remove_empty().await?;
+        Ok(sent)
     }
 
     async fn tidy(&self) -> Result<()> {
@@ -780,28 +993,30 @@ impl Engine {
                 }
             }
         }
-        self.enforce_limits(0).await
+        self.enforce_limits(0).await?;
+        match self.config.remote {
+            // once S3 has no records of them any more
+            Some(_) => Ok(()),
+            None => self.remove_empty().await,
+        }
     }
 
     /// Keeps S3 up to date, for as long as the server runs.
     pub async fn upload(self: Arc<Self>) {
-        let Some(remote) = &self.config.remote else {
-            return std::future::pending().await;
-        };
-        if self.claim.is_some() {
+        if self.claim.is_some() || self.config.remote.is_none() {
             return std::future::pending().await;
         }
         loop {
-            self.save(remote).await;
+            self.save().await;
             self.upload_wake.notified().await;
         }
     }
 
     /// Goes on until S3 has everything.
-    async fn save(&self, remote: &Remote) {
+    async fn save(&self) {
         let mut retry = MIN_UPLOAD_RETRY;
         loop {
-            match self.save_once(remote).await {
+            match self.save_once().await {
                 Ok(sent) => {
                     if sent > 0 {
                         println!("Uploaded {} KB", sent >> 10);
@@ -819,7 +1034,16 @@ impl Engine {
         }
     }
 
-    async fn upload_all(&self, remote: &Remote) -> Result<u64> {
+    /// Fails if another server has taken over S3.
+    async fn check_owner(&self) -> Result<()> {
+        match (&self.claim, &self.config.remote) {
+            (Some(claim), _) => claim.check().await,
+            (None, Some(remote)) => remote.check_owner(&self.owner_id).await,
+            (None, None) => Ok(()),
+        }
+    }
+
+    async fn upload_all(&self) -> Result<u64> {
         let mut due = vec![];
         for store in self.stores() {
             if store.table().is_upload_due().await {
@@ -829,10 +1053,7 @@ impl Engine {
         if due.is_empty() {
             return Ok(0);
         }
-        match &self.claim {
-            Some(claim) => claim.check().await?,
-            None => remote.check_owner(&self.owner_id).await?,
-        }
+        self.check_owner().await?;
         let mut sent = 0;
         for store in due {
             let table = store.table();
@@ -951,6 +1172,10 @@ impl Engine {
 #[cfg(test)]
 #[path = "engine_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "limits_tests.rs"]
+mod limits_tests;
 
 #[cfg(test)]
 #[path = "remote_tests.rs"]

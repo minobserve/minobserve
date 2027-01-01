@@ -53,7 +53,8 @@ fn version(path: &Path) -> Version {
 
 pub fn is_name(name: &str) -> bool {
     let is_valid = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
-    !name.is_empty() && name.chars().all(is_valid)
+    // the log keeps the length in a byte
+    !name.is_empty() && name.len() < 256 && name.chars().all(is_valid)
 }
 
 /// Reads one `name:password` per line. Mistakes are reported by line, since the text is secret.
@@ -70,7 +71,7 @@ fn parse(text: &str, user: &str) -> Result<BTreeMap<String, String>, String> {
             .filter(|(_, password)| !password.is_empty())
             .ok_or_else(|| problem("it has to be like name:password"))?;
         if !is_name(name) {
-            return Err(problem("a name has letters, digits and -_. only"));
+            return Err(problem("a name has up to 255 letters, digits and -_. only"));
         }
         if name == user {
             return Err(problem("this is the name of the main login"));
