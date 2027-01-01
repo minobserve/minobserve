@@ -51,7 +51,7 @@ use crate::{
     promql::{self, Output, Series},
     quotas::Quotas,
     record::{self, MAX_CHUNK, Refused, TIME},
-    search::Search,
+    search::{self, Search},
     serve::Peer,
 };
 
@@ -797,14 +797,18 @@ async fn search(
     let logs = app.engine.log_stream(&org, &request.stream);
     let not_found = || format!("There is no log stream {}", request.stream);
     let logs = logs.ok_or_else(|| Failure(StatusCode::NOT_FOUND, not_found()))?;
+    let notice = search::notice(&logs, &request.search);
     let search = Search::new(&logs, &request.search, request.start, request.end);
     if request.step.is_some() || request.by.is_some() {
         let step = request.step.map(|step| step.clamp(1, 1 << 30) * SECOND);
-        let counts = search.count(step, request.by.as_deref()).await?;
+        let find = |name: &str| logs.field_name(name).unwrap_or(record::clean_field(name));
+        let by = request.by.as_deref().map(find);
+        let counts = search.count(step, by.as_deref()).await?;
         let counts = counts
             .into_iter()
             .map(|((time, value), count)| json!([time, value, count]));
-        return Ok(Json(json!({ "counts": counts.collect::<Vec<_>>() })));
+        let counts: Vec<_> = counts.collect();
+        return Ok(Json(json!({ "counts": counts, "notice": notice })));
     }
     if request.from.saturating_add(request.size) > MAX_ROWS {
         return Err(bad_request(format!(
@@ -812,7 +816,7 @@ async fn search(
         )));
     }
     let hits = search.records(request.from, request.size).await?;
-    Ok(Json(json!({ "hits": hits })))
+    Ok(Json(json!({ "hits": hits, "notice": notice })))
 }
 
 /// A time as Prometheus accepts it: seconds since 1970, or RFC 3339.
@@ -1281,6 +1285,76 @@ mod tests {
         let replies = futures::future::join_all([&long; 4].map(|long| write("oslo:o", long)));
         let replies = replies.await;
         assert_eq!(replies.iter().filter(|s| **s == StatusCode::OK).count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn names_work_as_the_client_spells_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::for_test(dir.path());
+        let engine = Engine::open(config.clone()).await.unwrap();
+        let app = app(engine.clone(), config).unwrap();
+        let ask = async |method: &str, uri: &str, body: &str| {
+            let login = format!("Basic {}", BASE64_STANDARD.encode("u:p"));
+            let request = axum::http::Request::builder().method(method).uri(uri);
+            let request = request.header(header::CONTENT_TYPE, "application/json");
+            let reply = send(&app, request.header(header::AUTHORIZATION, login), body).await;
+            assert_eq!(reply.status(), StatusCode::OK, "{uri} {body}");
+            let body = axum::body::to_bytes(reply.into_body(), 1 << 20).await;
+            serde_json::from_slice::<Value>(&body.unwrap()).unwrap()
+        };
+        let records = r#"[{"User.Name":"bob"},{"User.Name":"eve"},{"User.Name":"eve"}]"#;
+        ask("POST", "/api/Prod/My.App/_json", records).await;
+        // some names change again if they are cleaned twice
+        let records = r#"[{"message":"app kubernetes io name web trace id t1"},
+            {"app.kubernetes.io/name":"web","trace:id":"t1","İd":"alice","i_d":"bob"}]"#;
+        ask("POST", "/api/Prod/Names/_json", records).await;
+        for _ in 0..2 {
+            for org in ["Prod", "prod"] {
+                let uri = format!("/api/{org}/streams?type=logs");
+                assert_eq!(ask("GET", &uri, "").await["list"][0]["name"], "my_app");
+                let uri = format!("/api/{org}/_query");
+                for field in ["User.Name", "user_name"] {
+                    let query =
+                        json!({"stream": "My.App", "start": 0, "end": i64::MAX, "by": field});
+                    let counts = ask("POST", &uri, &query.to_string()).await["counts"].take();
+                    let mut counts: Vec<_> = counts.as_array().unwrap().clone();
+                    counts.sort_by_key(|count| count[2].as_i64());
+                    let values: Vec<_> = counts.iter().map(|c| (&c[1], &c[2])).collect();
+                    assert_eq!(
+                        values,
+                        [(&json!("bob"), &json!(1)), (&json!("eve"), &json!(2))]
+                    );
+                }
+            }
+            let names = json!({"stream": "names", "start": 0, "end": i64::MAX});
+            let ask_names = async |key: &str, value: &str| {
+                let mut query = names.clone();
+                query[key] = value.into();
+                ask("POST", "/api/prod/_query", &query.to_string()).await
+            };
+            let record = ask_names("search", "i_d=bob").await["hits"][0].take();
+            let stored = record.as_object().unwrap().keys();
+            let stored = stored.map(|name| (name.as_str(), record[name].as_str()));
+            let sent = [
+                ("app.kubernetes.io/name", Some("web")),
+                ("trace:id", Some("t1")),
+                ("İd", Some("alice")),
+            ];
+            for (name, value) in stored.chain(sent) {
+                let Some(value) = value else { continue };
+                let reply = ask_names("search", &format!("{name}={value}")).await;
+                assert_eq!(reply["hits"], json!([record]), "{name}");
+                assert_eq!(reply["notice"], Value::Null, "{name}");
+                let counts = ask_names("by", name).await["counts"].take();
+                assert!(counts.to_string().contains(value), "{name}: {counts}");
+            }
+            let reply = ask_names("search", "\"trace:id=t1\"").await;
+            assert_eq!(
+                reply["hits"][0]["message"],
+                "app kubernetes io name web trace id t1"
+            );
+            engine.flush(&mut None).await.unwrap();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

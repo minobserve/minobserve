@@ -18,7 +18,11 @@ use std::ops::Range;
 use serde_json::{Map, Value, json};
 
 use super::*;
-use crate::{promql, promql::Output, search::Search};
+use crate::{
+    promql,
+    promql::Output,
+    search::{self, Search},
+};
 
 pub(super) const T0: i64 = 1_700_000_000_000_000;
 
@@ -398,6 +402,58 @@ async fn a_record_from_the_future_does_not_protect_old_ones() {
     let search = Search::new(&logs, "", 0, now() + 2 * day);
     let left = search.records(0, 10).await.unwrap();
     assert!(left.iter().map(|r| &r["message"]).eq(["future", "new"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn finds_fields_beyond_the_names_it_knows() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(config(dir.path())).await.unwrap();
+    let is_missing = |text: &str| {
+        let logs = engine.log_stream("O", "S").unwrap();
+        search::notice(&logs, text).is_some()
+    };
+    write(&engine, json!([{"_timestamp": T0, "message": "user bob"}])).await;
+    assert!(is_missing("user=bob"));
+    assert!(!is_missing("Message=x _timestamp>0 \"user=bob\""));
+    for part in 0..3 {
+        let fields = (0..500).map(|n| (format!("f{part}_{n}"), json!(n)));
+        write(&engine, json!([fields.collect::<Map<_, _>>()])).await;
+    }
+    let records = json!([
+        {"_timestamp": T0 + 1, "User": "bob", "app.kubernetes.io/name": "web", "trace:id": "t1"},
+        {"_timestamp": T0, "message": "app kubernetes io name web, trace id t1, http a b c d"},
+        {"_timestamp": T0, "message": "var log app web, C Windows web, x y z web"},
+    ]);
+    write(&engine, records).await;
+    // whatever is in memory, and then in a segment
+    for _ in 0..2 {
+        assert_eq!(search(&engine, "user=bob").await.len(), 1);
+        assert_eq!(search(&engine, "user=bob").await[0]["user"], "bob");
+        assert_eq!(search(&engine, "user=eve").await.len(), 0);
+        assert!(!is_missing("user=bob"));
+        for name in [
+            "app.kubernetes.io/name=web",
+            "app_kubernetes_io_name=web",
+            "trace:id=t1",
+        ] {
+            let hits = search(&engine, name).await;
+            assert_eq!(hits.len(), 1, "{name}");
+            assert_eq!(hits[0]["user"], "bob", "{name}");
+        }
+        for words in [
+            "\"app.kubernetes.io/name=web\"",
+            "\"trace:id=t1\"",
+            "http://a/b?c=d",
+            "var/log/app=web",
+            "C:/Windows=web",
+            "x:y:z=web",
+        ] {
+            let hits = search(&engine, words).await;
+            assert_eq!(hits.len(), 1, "{words}");
+            assert!(hits[0]["message"].is_string(), "{words}");
+        }
+        engine.flush(&mut None).await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

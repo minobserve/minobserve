@@ -29,7 +29,7 @@ use crate::{
     engine::now,
     files::{BATCH_ROWS, Files},
     index::{self, Words},
-    record::{Chunk, Fields, Kind, OVERFLOW, Reader, TEXT_FIELDS, TIME, to_batch},
+    record::{Chunk, Fields, Kind, OVERFLOW, Reader, TEXT_FIELDS, TIME, clean_field, to_batch},
     summary::Summary,
     table::{Change, Info, Segment, Segments, Table, merged_info},
     words::each_word,
@@ -52,6 +52,25 @@ struct State {
     fields: Arc<Fields>,
     /// Names of fields that have no column.
     extra: BTreeSet<String>,
+}
+
+/// Whether it looks like `trace:id` or `app.kubernetes.io/name`, and not like an address or a path.
+fn is_key(name: &str) -> bool {
+    let is_word = |text: &str| {
+        let is_part = |c: char| c.is_alphanumeric() || "_.-@".contains(c);
+        text.starts_with(char::is_alphanumeric) && text.chars().all(is_part)
+    };
+    match name.split_once('/') {
+        // a label of Kubernetes, whose first part is a domain
+        Some((domain, rest)) => domain.contains('.') && is_word(domain) && is_word(rest),
+        None => name.split(':').count() <= 2 && name.split(':').all(is_word),
+    }
+}
+
+impl State {
+    fn has_field(&self, name: &str) -> bool {
+        self.fields.iter().any(|(field, _)| field == name) || self.extra.contains(name)
+    }
 }
 
 pub struct Logs {
@@ -146,9 +165,20 @@ impl Logs {
         (state.fields.clone(), state.extra.clone())
     }
 
-    pub fn has_field(&self, name: &str) -> bool {
+    /// Whether no record has the field. Beyond so many names, the server does not know it.
+    pub fn is_missing(&self, name: &str) -> bool {
         let state = self.state.read().unwrap();
-        state.fields.iter().any(|(field, _)| field == name) || state.extra.contains(name)
+        !state.has_field(name) && state.extra.len() < MAX_NAMES
+    }
+
+    /// The name of the field here, which may have been changed since the client sent it.
+    pub fn field_name(&self, name: &str) -> Option<String> {
+        let state = self.state.read().unwrap();
+        let mut names = [name.to_string(), clean_field(name)].into_iter();
+        let known = names.find(|name| state.has_field(name));
+        // with too many names to know them all, it may be one if it looks like one
+        let may_be = state.extra.len() >= MAX_NAMES && is_key(name);
+        known.or_else(|| may_be.then(|| clean_field(name)))
     }
 
     pub fn freeze(&self, through: u64) {

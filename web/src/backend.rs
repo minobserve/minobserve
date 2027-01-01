@@ -27,22 +27,25 @@ pub fn filter(search: &str, _: &[Field]) -> String {
     search.to_string()
 }
 
+/// A page of records, and what may be wrong with the search.
+#[derive(Clone, Deserialize)]
+pub struct Rows {
+    pub hits: Vec<Value>,
+    #[serde(default)]
+    pub notice: Option<String>,
+}
+
 impl Search {
     fn path(&self) -> String {
         format!("/api/{}/_query", encode(&self.org))
     }
 
-    pub async fn rows(&self, from: usize) -> Result<Vec<Value>> {
-        #[derive(Deserialize)]
-        struct Body {
-            hits: Vec<Value>,
-        }
+    pub async fn rows(&self, from: usize) -> Result<Rows> {
         let query = json!({
             "stream": self.stream, "search": self.filter, "start": self.start, "end": self.end,
             "from": from, "size": PAGE_SIZE,
         });
-        let body: Body = read(post(&self.path()).json(&query)?.send().await?).await?;
-        Ok(body.hits)
+        read(post(&self.path()).json(&query)?.send().await?).await
     }
 
     pub async fn histogram(&self) -> Result<Histogram> {

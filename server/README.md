@@ -208,13 +208,17 @@ All but the login and `/healthz` and `/writez` need basic auth, or the cookie of
 | `GET /api/{org}/prometheus/api/v1/...` | `query`, `query_range`, `labels`, `label/{name}/values`, `series`, `metadata` |
 | `GET /api/{org}/streams?type=logs`, `metrics` | names, fields and sizes |
 
+Names of organizations and streams become lowercase, and other characters than letters, digits and `-`
+become `_`: `Prod/My.App` is `prod/my_app`. Requests can use either form. So two names that differ only
+in this way share their data.
+
 A log search has times in microseconds, and the same [search text](../web#search) as the UI:
 
 ```json
 {"stream": "app", "search": "timeout level=error", "start": 0, "end": 1800000000000000, "size": 100}
 ```
 
-It returns the newest records as `hits`. With `"step": 60` or `"by": "level"` it returns `counts`
+It returns the newest records as `hits`, and a `notice` if no record has one of the fields. With `"step": 60` or `"by": "level"` it returns `counts`
 instead: a list of time, value and number of records.
 
 ## How it stores data

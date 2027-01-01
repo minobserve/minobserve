@@ -719,7 +719,7 @@ impl Engine {
 
     /// Moves everything from the memory and the log to segments. After an error, `frozen` says
     /// what the next call has to finish first.
-    async fn flush(&self, frozen: &mut Option<u64>) -> Result<()> {
+    pub async fn flush(&self, frozen: &mut Option<u64>) -> Result<()> {
         if self.memory.load(Ordering::Relaxed) == 0 {
             return Ok(());
         }
@@ -930,6 +930,7 @@ impl Engine {
     }
 
     pub fn logs(&self, org: &str) -> Vec<Arc<Logs>> {
+        let org = clean_name(org);
         let logs = self.logs.read().unwrap();
         logs.values()
             .filter(|logs| logs.org == org)
@@ -939,11 +940,11 @@ impl Engine {
 
     pub fn log_stream(&self, org: &str, stream: &str) -> Option<Arc<Logs>> {
         let logs = self.logs.read().unwrap();
-        logs.get(&(org.to_string(), stream.to_string())).cloned()
+        logs.get(&(clean_name(org), clean_name(stream))).cloned()
     }
 
     pub fn metrics(&self, org: &str) -> Option<Arc<Metrics>> {
-        self.metrics.read().unwrap().get(org).cloned()
+        self.metrics.read().unwrap().get(&clean_name(org)).cloned()
     }
 }
 

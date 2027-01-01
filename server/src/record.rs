@@ -308,6 +308,13 @@ fn time(value: &Value) -> Option<i64> {
     })
 }
 
+/// The form that the name of a field gets.
+pub fn clean_field(name: &str) -> String {
+    let chars = name.chars();
+    let chars = chars.map(|c| if c.is_alphanumeric() { c } else { '_' });
+    chars.flat_map(char::to_lowercase).collect()
+}
+
 /// Gives each nested value a field of its own, within limits. Beyond them, objects stay JSON text,
 /// and other values are together in the field [`MORE`].
 fn flatten(record: Map<String, Value>) -> Map<String, Value> {
@@ -318,7 +325,7 @@ fn flatten(record: Map<String, Value>) -> Map<String, Value> {
     };
     let mut own: Vec<_> = record.into_iter().collect();
     // the first field with a name keeps it, which is the one that already has its final form
-    own.sort_by_key(|(name, value)| (value.is_object(), clean(name) != *name));
+    own.sort_by_key(|(name, value)| (value.is_object(), clean_field(name) != *name));
     let more = own.split_off(own.len().min(MAX_RECORD_FIELDS));
     flat.more.extend(more);
     flat.add("", own);
@@ -335,13 +342,6 @@ fn flatten(record: Map<String, Value>) -> Map<String, Value> {
     fields
 }
 
-/// The form that the name of a field gets.
-fn clean(name: &str) -> String {
-    let chars = name.chars();
-    let chars = chars.map(|c| if c.is_alphanumeric() { c } else { '_' });
-    chars.flat_map(char::to_lowercase).collect()
-}
-
 struct Flat {
     fields: Map<String, Value>,
     more: Map<String, Value>,
@@ -352,7 +352,7 @@ struct Flat {
 impl Flat {
     fn add(&mut self, prefix: &str, record: impl IntoIterator<Item = (String, Value)>) {
         for (name, value) in record {
-            let mut name = clean(&name);
+            let mut name = clean_field(&name);
             if !prefix.is_empty() {
                 name = format!("{prefix}_{name}");
             }
