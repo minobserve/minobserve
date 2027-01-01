@@ -74,11 +74,18 @@ fn is_address(url: &str) -> bool {
     let (Some(host), Some(authority)) = (uri.host(), uri.authority()) else {
         return false;
     };
+    let authority = authority.as_str();
+    let address = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
     // the library ignores a port that is no number
-    let has_port = !authority.as_str().ends_with(host);
+    let has_port = address != host;
     matches!(uri.scheme_str(), Some("http" | "https"))
         && !host.is_empty()
         && (!has_port || uri.port_u16().is_some())
+}
+
+/// What the address has as one part of its path. Otherwise the records would go elsewhere.
+fn is_path_part(name: &str) -> bool {
+    !name.contains(['/', '?', '#', '%']) && !matches!(name, "." | "..")
 }
 
 fn check_url(name: &str, url: &str) -> Result<(), String> {
@@ -93,6 +100,9 @@ impl Config {
         let server = required("MINOBSERVE_URL")?;
         let org = var("MINOBSERVE_ORG").unwrap_or("default".into());
         check_url("MINOBSERVE_URL", &server)?;
+        if server.contains(['?', '#']) {
+            return Err(format!("MINOBSERVE_URL={server} cannot have a ? or #"));
+        }
         let config = Self {
             url: format!("{}/api/{org}", server.trim_end_matches('/')),
             login: pair("MINOBSERVE_USER", "MINOBSERVE_PASSWORD")?,
@@ -112,6 +122,13 @@ impl Config {
             scrape_interval: Duration::from_secs(number("MINOBSERVE_SCRAPE_INTERVAL", 60)?.max(1)),
             labels: labels("MINOBSERVE_LABELS")?,
         };
+        for (name, part) in [("ORG", &org), ("STREAM", &config.stream)] {
+            if !is_path_part(part) {
+                return Err(format!(
+                    "MINOBSERVE_{name}={part} cannot have any of / ? # %"
+                ));
+            }
+        }
         let address = format!("{}/{}/_json", config.url, config.stream);
         if !is_address(&address) {
             let names = "MINOBSERVE_URL, _ORG and _STREAM";
@@ -177,6 +194,9 @@ mod tests {
             "https://example.com:5080/x",
             "http://10.0.0.1:5080",
             "http://[::1]:5080",
+            "http://[::1]",
+            "http://logs:logs@logs:5080",
+            "http://a/metrics?format=text",
         ] {
             assert!(is_address(url), "{url}");
         }
@@ -189,8 +209,17 @@ mod tests {
             "http://:5080",
             "https://example .com",
             "http://a:b",
+            "http://logs:logs",
+            "http://logs:logs@logs:logs",
+            "http://[::1]:x",
         ] {
             assert!(!is_address(url), "{url}");
+        }
+        for name in ["default", "My.App", "app-1_x"] {
+            assert!(is_path_part(name), "{name}");
+        }
+        for name in ["a/b", "a?b", "a#b", "a%2Fb", "..", "."] {
+            assert!(!is_path_part(name), "{name}");
         }
     }
 }
