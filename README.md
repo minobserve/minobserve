@@ -15,6 +15,9 @@ waits for the disk.
 
 ## Run
 
+Replace `ADMIN-PASSWORD` and `AGENT-PASSWORD` with random ones, such as from `openssl rand -hex 16`. The server
+does not start with these two; `docker logs server` says why.
+
 ```sh
 ./build.sh       # both images; FEATURES=s3 and ARCH=arm64 are possible
 docker network create minobserve
