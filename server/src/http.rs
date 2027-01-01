@@ -44,7 +44,7 @@ use tower_http::decompression::RequestDecompressionLayer;
 
 use crate::{
     clusters::{self, Clusters},
-    config::{Config, GATEWAY, Gateway},
+    config::{Config, GATEWAY},
     engine::{Data, Engine, Kept, Unwritten, clean_name, now},
     logins::{Attempts, Ended},
     metrics::{self, Labels, Metrics, Summary},
@@ -249,55 +249,23 @@ impl App {
         self.is_same(&format!("{user}\0{password}"), &right)
     }
 
-    /// The logins that can only write, or nothing for every other name. Somebody who guesses can
-    /// keep out an agent only if it has the same address and has not sent anything yet.
-    fn writer_login(
-        &self,
-        address: IpAddr,
-        user: &str,
-        password: &str,
-        headers: &HeaderMap,
-    ) -> Option<Result<Login, Failure>> {
-        let clusters = self.clusters.as_ref();
-        let of_cluster = clusters.and_then(|clusters| clusters.password(user));
-        let gateway = self.config.gateway.as_ref().filter(|_| user == GATEWAY);
-        if of_cluster.is_none() && gateway.is_none() {
-            return None;
-        }
-        let attempts = &self.attempts;
-        if attempts.is_blocked(address, Some(user)) && !attempts.is_known(address, user) {
-            attempts.report(address, user);
-            return Some(Err(too_many_tries()));
-        }
-        let is_cluster = of_cluster.is_some_and(|right| self.is_same(password, &right));
-        let is_gateway = gateway.is_some_and(|gateway| self.is_same(password, &gateway.password));
-        if !is_cluster && !is_gateway {
-            let is_blocked = attempts.is_blocked(address, Some(user));
-            attempts.failed(address, Some(user));
-            attempts.report(address, user);
-            return Some(Err(if is_blocked {
-                too_many_tries()
-            } else {
-                is_wrong()
-            }));
-        }
-        attempts.worked(address, user);
-        let login = match gateway.filter(|_| !is_cluster) {
-            Some(gateway) => named_by(gateway, headers).map(Login::Cluster),
-            None => Some(Login::Cluster(user.to_string())),
-        };
-        Some(login.ok_or_else(is_wrong))
+    /// The logins that can only write. They work however many others fail, so that nobody can
+    /// keep agents out.
+    fn cluster_login(&self, user: &str, password: &str) -> Option<Login> {
+        let right = self.clusters.as_ref()?.password(user)?;
+        self.is_same(password, &right)
+            .then(|| Login::Cluster(user.to_string()))
     }
 
     fn main_login(&self, address: IpAddr, user: &str, password: &str) -> Result<Login, Failure> {
-        if self.attempts.is_blocked(address, None) {
+        if self.attempts.is_blocked(address) {
             self.attempts.report(address, user);
             return Err(too_many_tries());
         }
         if self.is_main(user, password) {
             return Ok(Login::Main);
         }
-        self.attempts.failed(address, None);
+        self.attempts.failed(address);
         self.attempts.report(address, user);
         Err(is_wrong())
     }
@@ -312,6 +280,21 @@ impl App {
         });
         let peer = extensions.get().map(|Peer(address)| *address);
         named.or(peer).unwrap_or(Ipv4Addr::UNSPECIFIED.into())
+    }
+
+    /// The cluster that a gateway names, if this is the login of the gateway.
+    fn gateway_login(&self, user: &str, password: &str, headers: &HeaderMap) -> Option<Login> {
+        let gateway = self.config.gateway.as_ref()?;
+        if user != GATEWAY || !self.is_same(password, &gateway.password) {
+            return None;
+        }
+        let mut names = headers.get_all(&gateway.header).iter();
+        // a second one can come from a client, through a gateway that only adds its own
+        let (Some(name), None) = (names.next(), names.next()) else {
+            return None;
+        };
+        let name = name.to_str().ok().filter(|name| clusters::is_name(name))?;
+        Some(Login::Cluster(name.to_string()))
     }
 
     fn session(&self) -> String {
@@ -354,9 +337,10 @@ impl App {
         let decoded = String::from_utf8(decoded).unwrap_or_default();
         let (user, password) = decoded.split_once(':').ok_or_else(please_log_in)?;
         let address = self.address(headers, request.extensions());
-        let login = self.writer_login(address, user, password, headers);
+        let login = self.cluster_login(user, password);
+        let login = login.or_else(|| self.gateway_login(user, password, headers));
         // every other name gets the same replies, so that nobody can find out the right one
-        login.unwrap_or_else(|| self.main_login(address, user, password))
+        login.map_or_else(|| self.main_login(address, user, password), Ok)
     }
 }
 
@@ -368,17 +352,6 @@ fn too_many_tries() -> Failure {
 fn is_wrong() -> Failure {
     let message = "The name or password is wrong".to_string();
     Failure(StatusCode::UNAUTHORIZED, message)
-}
-
-/// The cluster that a gateway names.
-fn named_by(gateway: &Gateway, headers: &HeaderMap) -> Option<String> {
-    let mut names = headers.get_all(&gateway.header).iter();
-    // a second one can come from a client, through a gateway that only adds its own
-    let (Some(name), None) = (names.next(), names.next()) else {
-        return None;
-    };
-    let name = name.to_str().ok().filter(|name| clusters::is_name(name));
-    name.map(String::from)
 }
 
 async fn main_only(
@@ -1077,6 +1050,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+    use crate::config::Gateway;
 
     #[tokio::test(flavor = "multi_thread")]
     async fn takes_requests_with_the_headers_of_vector() {
@@ -1285,49 +1259,6 @@ mod tests {
                 .header("x-real-ip", "10.0.0.1");
             assert_eq!(send(&app, request, "{}").await.status(), expected);
         }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn nobody_can_guess_the_password_of_a_cluster() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = Config::for_test(dir.path());
-        config.clusters = Some("berlin:berlin-secret paris:paris-secret".into());
-        config.gateway = Some(Gateway {
-            password: "gateway-secret".into(),
-            header: HeaderName::from_static("x-mo-cluster"),
-        });
-        config.client_ip_header = Some(HeaderName::from_static("x-real-ip"));
-        let engine = Engine::open(config.clone()).await.unwrap();
-        let app = app(engine, config).unwrap();
-        let write = async |address: &str, login: &str| {
-            let request = axum::http::Request::post("/api/o/s/_json")
-                .header(
-                    header::AUTHORIZATION,
-                    format!("Basic {}", BASE64_STANDARD.encode(login)),
-                )
-                .header("x-mo-cluster", "rome")
-                .header("x-real-ip", address);
-            send(&app, request, "{}").await.status()
-        };
-        let (ok, wrong) = (StatusCode::OK, StatusCode::UNAUTHORIZED);
-        let blocked = StatusCode::TOO_MANY_REQUESTS;
-        assert_eq!(write("10.0.0.1", "berlin:berlin-secret").await, ok);
-        let expected = [[wrong; 10], [blocked; 10]].concat();
-        for (address, name) in [("1", "berlin"), ("2", "berlin"), ("2", "gateway")] {
-            for (n, expected) in expected.iter().enumerate() {
-                let status = write(&format!("10.0.0.{address}"), &format!("{name}:{n}")).await;
-                assert_eq!(status, *expected);
-            }
-        }
-        // the right one tells nothing to somebody who guesses, but an agent goes on
-        assert_eq!(write("10.0.0.2", "berlin:berlin-secret").await, blocked);
-        assert_eq!(write("10.0.0.2", "gateway:gateway-secret").await, blocked);
-        assert_eq!(write("10.0.0.1", "berlin:berlin-secret").await, ok);
-        // neither others at the same address nor the same login from elsewhere have to wait
-        assert_eq!(write("10.0.0.2", "paris:paris-secret").await, ok);
-        assert_eq!(write("10.0.0.2", "u:p").await, ok);
-        assert_eq!(write("10.0.0.3", "berlin:berlin-secret").await, ok);
-        assert_eq!(write("10.0.0.3", "gateway:gateway-secret").await, ok);
     }
 
     #[test]

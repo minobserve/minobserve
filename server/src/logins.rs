@@ -16,7 +16,7 @@
 //! What makes it hard to guess the main password, and ends sessions before their time.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs, io,
     net::{IpAddr, Ipv6Addr},
     path::PathBuf,
@@ -33,11 +33,11 @@ const NETWORK_BITS: u32 = 48;
 /// Who has tried the most recently, so that many addresses cannot fill the memory.
 const MAX_ENTRIES: usize = 4096;
 const REPORT_EVERY: Duration = Duration::from_secs(10);
-/// A shorter password can be guessed, however slow the guesses are.
+/// Nothing limits who guesses the password of a cluster, since that could keep out its agents.
 const MIN_PASSWORD: usize = 12;
 
-/// Who tries, and as which cluster, or as the main login. So one cannot use up the tries of another.
-type Key = (IpAddr, u32, Option<String>);
+/// A network, with the number of its bits.
+type Key = (IpAddr, u32);
 
 #[derive(Default)]
 struct Failed {
@@ -49,12 +49,7 @@ struct Failed {
 
 /// Wrong passwords.
 #[derive(Default)]
-pub struct Attempts {
-    failed: Mutex<Failed>,
-    /// From where clusters have sent something. They go on even if somebody behind the same proxy
-    /// guesses.
-    known: Mutex<HashSet<Key>>,
-}
+pub struct Attempts(Mutex<Failed>);
 
 /// The first bits of an IPv6 address.
 fn prefix(address: IpAddr, bits: u32) -> IpAddr {
@@ -70,17 +65,16 @@ pub fn network(address: IpAddr) -> IpAddr {
 }
 
 /// Whose tries count, with how many there are.
-fn keys(address: IpAddr, cluster: Option<&str>) -> impl Iterator<Item = (Key, u32)> {
+fn keys(address: IpAddr) -> impl Iterator<Item = (Key, u32)> {
     let has_network = address.to_canonical().is_ipv6();
     let networks = [(64, TRIES), (NETWORK_BITS, NETWORK_TRIES)];
     let networks = networks.into_iter().take(1 + usize::from(has_network));
-    let cluster = cluster.map(String::from);
-    networks.map(move |(bits, tries)| ((prefix(address, bits), bits, cluster.clone()), tries))
+    networks.map(move |(bits, tries)| ((prefix(address, bits), bits), tries))
 }
 
 /// Whether the password is one that everybody can read.
 pub fn is_example(password: &str) -> bool {
-    password.contains("change-me")
+    password.contains("change-me") || ["ADMIN-PASSWORD", "AGENT-PASSWORD"].contains(&password)
 }
 
 /// What is wrong with the password of a cluster, which no person has to type.
@@ -94,24 +88,24 @@ pub fn problem_of(password: &str) -> Option<String> {
 
 impl Attempts {
     /// Whether this address has to wait before it can try another password.
-    pub fn is_blocked(&self, address: IpAddr, cluster: Option<&str>) -> bool {
-        let (now, failed) = (Instant::now(), self.failed.lock().unwrap());
-        let mut keys = keys(address, cluster);
+    pub fn is_blocked(&self, address: IpAddr) -> bool {
+        let (now, failed) = (Instant::now(), self.0.lock().unwrap());
+        let mut keys = keys(address);
         keys.any(|(key, tries)| {
             let limit = now + TRY_EVERY * TRIES / tries * (tries - 1);
             failed.free_at.get(&key).is_some_and(|free| *free > limit)
         })
     }
 
-    pub fn failed(&self, address: IpAddr, cluster: Option<&str>) {
+    pub fn failed(&self, address: IpAddr) {
         let now = Instant::now();
-        let free_at = &mut self.failed.lock().unwrap().free_at;
-        for (key, tries) in keys(address, cluster) {
+        let free_at = &mut self.0.lock().unwrap().free_at;
+        for (key, tries) in keys(address) {
             if free_at.len() >= MAX_ENTRIES && !free_at.contains_key(&key) {
                 free_at.retain(|_, free| *free > now);
                 // the one with the fewest wrong tries, so that nobody new is kept out
                 let first = free_at.iter().min_by_key(|(_, free)| **free);
-                if let Some(first) = first.map(|(key, _)| key.clone())
+                if let Some(first) = first.map(|(key, _)| *key)
                     && free_at.len() >= MAX_ENTRIES
                 {
                     free_at.remove(&first);
@@ -122,26 +116,9 @@ impl Attempts {
         }
     }
 
-    /// After the right password of a cluster.
-    pub fn worked(&self, address: IpAddr, cluster: &str) {
-        let key = (network(address), 64, Some(cluster.to_string()));
-        let mut known = self.known.lock().unwrap();
-        if !known.contains(&key) {
-            if known.len() >= MAX_ENTRIES {
-                known.clear();
-            }
-            known.insert(key);
-        }
-    }
-
-    pub fn is_known(&self, address: IpAddr, cluster: &str) -> bool {
-        let key = (network(address), 64, Some(cluster.to_string()));
-        self.known.lock().unwrap().contains(&key)
-    }
-
     /// Writes to the log, but not for each of many.
     pub fn report(&self, address: IpAddr, user: &str) {
-        let mut failed = self.failed.lock().unwrap();
+        let mut failed = self.0.lock().unwrap();
         failed.unreported += 1;
         if failed.reported.is_none_or(|at| at.elapsed() > REPORT_EVERY) {
             let user: String = user.chars().take(100).collect();
@@ -206,17 +183,16 @@ mod tests {
         let attempts = Attempts::default();
         let (a, b) = (ip("10.0.0.1"), ip("10.0.0.2"));
         for _ in 0..TRIES {
-            assert!(!attempts.is_blocked(a, None));
-            attempts.failed(a, None);
+            assert!(!attempts.is_blocked(a));
+            attempts.failed(a);
         }
-        assert!(attempts.is_blocked(a, None) && !attempts.is_blocked(b, None));
-        assert!(!attempts.is_blocked(a, Some("x")));
+        assert!(attempts.is_blocked(a) && !attempts.is_blocked(b));
         for n in 0..TRIES {
-            attempts.failed(ip(&format!("2001:db8::{n}:1")), None);
+            attempts.failed(ip(&format!("2001:db8::{n}:1")));
         }
-        assert!(attempts.is_blocked(ip("2001:db8::ffff:0:0:1"), None));
-        assert!(!attempts.is_blocked(ip("2001:db8:0:1::1"), None));
-        assert!(attempts.is_blocked(ip("::ffff:10.0.0.1"), None));
+        assert!(attempts.is_blocked(ip("2001:db8::ffff:0:0:1")));
+        assert!(!attempts.is_blocked(ip("2001:db8:0:1::1")));
+        assert!(attempts.is_blocked(ip("::ffff:10.0.0.1")));
     }
 
     #[test]
@@ -225,30 +201,36 @@ mod tests {
         let mut tries = 0;
         for n in 0..2 * MAX_ENTRIES {
             let address = ip(&format!("2001:db8:0:{n:x}::1"));
-            if !attempts.is_blocked(address, None) {
-                attempts.failed(address, None);
+            if !attempts.is_blocked(address) {
+                attempts.failed(address);
                 tries += 1;
             }
         }
         // one network, whose owner has all of these
         assert!((NETWORK_TRIES..NETWORK_TRIES + 20).contains(&tries));
-        assert!(!attempts.is_blocked(ip("2001:db8:1::1"), None));
+        assert!(!attempts.is_blocked(ip("2001:db8:1::1")));
 
         let first = ip("10.0.0.1");
-        (0..TRIES).for_each(|_| attempts.failed(first, None));
+        (0..TRIES).for_each(|_| attempts.failed(first));
         for n in 0..2 * MAX_ENTRIES as u32 {
             let address = IpAddr::V4((0x0b00_0000 + n).into());
-            assert!(!attempts.is_blocked(address, None));
-            attempts.failed(address, None);
+            assert!(!attempts.is_blocked(address));
+            attempts.failed(address);
         }
-        assert!(attempts.failed.lock().unwrap().free_at.len() <= MAX_ENTRIES);
-        assert!(!attempts.is_blocked(ip("99.0.0.1"), None));
-        assert!(attempts.is_blocked(first, None));
+        assert!(attempts.0.lock().unwrap().free_at.len() <= MAX_ENTRIES);
+        assert!(!attempts.is_blocked(ip("99.0.0.1")));
+        assert!(attempts.is_blocked(first));
     }
 
     #[test]
     fn short_passwords_have_a_problem() {
-        for password in ["", "secret", "change-me-too", "elevenchars"] {
+        for password in [
+            "",
+            "secret",
+            "change-me-too",
+            "AGENT-PASSWORD",
+            "elevenchars",
+        ] {
             assert!(problem_of(password).is_some(), "{password}");
         }
         assert!(problem_of("twelve chars").is_none());
