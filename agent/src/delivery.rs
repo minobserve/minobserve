@@ -2,9 +2,11 @@
 //! after it can go on.
 
 use std::{
+    borrow::Cow,
     fs::{self, File},
     io::{self, Write},
     path::PathBuf,
+    sync::Mutex,
     time::SystemTime,
 };
 
@@ -89,29 +91,25 @@ impl Refused {
     }
 }
 
-/// Splits a body into two with about half of the records each, or returns nothing for one record.
-fn split(kind: Kind, body: &[u8]) -> io::Result<Option<[Vec<u8>; 2]>> {
+fn decompress(kind: Kind, body: &[u8]) -> io::Result<Vec<u8>> {
     match kind {
-        Kind::Logs => {
-            let bytes = zstd::decode_all(body)?;
-            let Some(cut) = middle_of_lines(&bytes) else {
-                return Ok(None);
-            };
-            let (first, second) = bytes.split_at(cut);
-            Ok(Some([
-                zstd::encode_all(first, 1)?,
-                zstd::encode_all(second, 1)?,
-            ]))
-        }
-        Kind::Metrics => {
-            let bytes = snap::raw::Decoder::new().decompress_vec(body)?;
-            let Some(cut) = middle_of_series(&bytes) else {
-                return Ok(None);
-            };
-            let (first, second) = bytes.split_at(cut);
-            let compress = |bytes: &[u8]| snap::raw::Encoder::new().compress_vec(bytes);
-            Ok(Some([compress(first)?, compress(second)?]))
-        }
+        Kind::Logs => zstd::decode_all(body),
+        Kind::Metrics => Ok(snap::raw::Decoder::new().decompress_vec(body)?),
+    }
+}
+
+fn compress(kind: Kind, bytes: &[u8]) -> io::Result<Vec<u8>> {
+    match kind {
+        Kind::Logs => zstd::encode_all(bytes, 1),
+        Kind::Metrics => Ok(snap::raw::Encoder::new().compress_vec(bytes)?),
+    }
+}
+
+/// Where to split into two parts with about half of the records each, or nothing for one record.
+fn middle(kind: Kind, bytes: &[u8]) -> Option<usize> {
+    match kind {
+        Kind::Logs => middle_of_lines(bytes),
+        Kind::Metrics => middle_of_series(bytes),
     }
 }
 
@@ -146,20 +144,58 @@ fn middle_of_series(bytes: &[u8]) -> Option<usize> {
     cut
 }
 
-pub struct Delivery<'a> {
-    pub client: &'a Client,
-    pub refused: &'a Refused,
+/// How much of a batch is at the server or aside, so that the next try does not send it again.
+#[derive(Default)]
+struct Progress {
+    batch: (u32, usize),
+    /// Before compression.
+    done: usize,
 }
 
-impl Delivery<'_> {
-    /// Returns without an error only if all records are at the server or have been put aside.
-    /// After an error, all of them have to be sent again.
-    pub fn send(&self, payload: &[u8]) -> Result<(), String> {
-        let (header, body) = Header::parse(payload).ok_or("The payload has no header")?;
-        self.send_parts(header.kind, body, &mut 0)
+pub struct Delivery<'a> {
+    client: &'a Client,
+    refused: &'a Refused,
+    progress: Mutex<Progress>,
+}
+
+impl<'a> Delivery<'a> {
+    pub fn new(client: &'a Client, refused: &'a Refused) -> Self {
+        Self {
+            client,
+            refused,
+            progress: Mutex::default(),
+        }
     }
 
-    fn send_parts(&self, kind: Kind, body: &[u8], searches: &mut usize) -> Result<(), String> {
+    /// Returns without an error only if all records are at the server or have been put aside.
+    /// After an error, it has to be called again with the same payload.
+    pub fn send(&self, payload: &[u8]) -> Result<(), String> {
+        let (header, body) = Header::parse(payload).ok_or("The payload has no header")?;
+        let batch = (crc32fast::hash(payload), payload.len());
+        let mut progress = self.progress.lock().unwrap();
+        if progress.batch != batch {
+            *progress = Progress { batch, done: 0 };
+        }
+        let rest = match progress.done {
+            0 => Cow::Borrowed(body),
+            done => decompress(header.kind, body)
+                .and_then(|bytes| compress(header.kind, &bytes[done..]))
+                .map_err(|e| e.to_string())?
+                .into(),
+        };
+        self.send_parts(header.kind, &rest, &mut 0, &mut progress.done)?;
+        // the next batch can have the same content
+        *progress = Progress::default();
+        Ok(())
+    }
+
+    fn send_parts(
+        &self,
+        kind: Kind,
+        body: &[u8],
+        searches: &mut usize,
+        done: &mut usize,
+    ) -> Result<(), String> {
         let (message, can_split, by_server) = match self.client.send(kind, body) {
             Ok(()) => return Ok(()),
             Err(Failure::Later(message)) => return Err(message),
@@ -170,9 +206,15 @@ impl Delivery<'_> {
             }
         };
         let failed = |e: io::Error| format!("{message} (and then: {e})");
-        if can_split && let Some(parts) = split(kind, body).map_err(failed)? {
-            let mut parts = parts.iter();
-            return parts.try_for_each(|part| self.send_parts(kind, part, searches));
+        let bytes = decompress(kind, body).map_err(failed)?;
+        if can_split && let Some(cut) = middle(kind, &bytes) {
+            let (first, second) = bytes.split_at(cut);
+            for part in [first, second] {
+                let (body, before) = (compress(kind, part).map_err(failed)?, *done);
+                self.send_parts(kind, &body, searches, done)?;
+                *done = before + part.len();
+            }
+            return Ok(());
         }
         if !by_server {
             return Err(format!("Not even one record can pass: {message}"));
@@ -277,10 +319,7 @@ mod tests {
             let has_bad = String::from_utf8_lossy(body).contains(bad);
             reply(if has_bad { 400 } else { 200 })
         });
-        let delivery = Delivery {
-            client: &client,
-            refused: &refused,
-        };
+        let delivery = Delivery::new(&client, &refused);
         let mut all = lines(1000);
         // the second time is like after an error, and must not add anything
         for _ in 0..2 {
@@ -303,10 +342,7 @@ mod tests {
             *counter.lock().unwrap() += 1;
             reply(400)
         });
-        let delivery = Delivery {
-            client: &client,
-            refused: &refused,
-        };
+        let delivery = Delivery::new(&client, &refused);
         delivery.send(&logs(&lines(1000))).unwrap();
         assert!(*count.lock().unwrap() <= 2 * MAX_SEARCHES + 1);
         let mut kept: Vec<String> = texts(&refused.dir)
@@ -331,10 +367,7 @@ mod tests {
                 false if body[0] == b'{' => reply(200),
                 false => (204, String::new()),
             });
-            let delivery = Delivery {
-                client: &client,
-                refused: &refused,
-            };
+            let delivery = Delivery::new(&client, &refused);
             delivery.send(&logs(&lines(1000))).unwrap();
             let received_logs = std::mem::take(&mut *received.lock().unwrap());
             assert_eq!(received_logs.concat(), lines(1000).concat().as_bytes());
@@ -357,6 +390,33 @@ mod tests {
                 fs::remove_dir_all(&refused.dir).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn what_has_arrived_is_not_sent_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let refused = Refused::new(dir.path().join("refused"), 1 << 20);
+        let limit = Arc::new(Mutex::new(500));
+        let proxy = limit.clone();
+        let (client, received) = serve(move |body| match body.len() > *proxy.lock().unwrap() {
+            true => (413, "<html>too large</html>".into()),
+            false => reply(200),
+        });
+        let delivery = Delivery::new(&client, &refused);
+        // some are the same, and still all of them have to arrive
+        let mut all = [lines(200), lines(200)].concat();
+        all[300] = format!("{{\"m\":\"{}\"}}\n", "x".repeat(600));
+        let arrived = || String::from_utf8(received.lock().unwrap().concat()).unwrap();
+        for _ in 0..3 {
+            assert!(delivery.send(&logs(&all)).is_err());
+            assert_eq!(arrived(), all[..300].concat());
+        }
+        *limit.lock().unwrap() = 5000;
+        delivery.send(&logs(&all)).unwrap();
+        assert_eq!(arrived(), all.concat());
+        // the next batch is not the same one, even with the same content
+        delivery.send(&logs(&all)).unwrap();
+        assert_eq!(arrived(), all.concat().repeat(2));
     }
 
     #[test]

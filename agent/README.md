@@ -59,7 +59,8 @@ can make the agent send records again, but not skip any.
 A record leaves the queue once the server has said that it is saved. Each other reply, such as that
 of the login page of a network, only makes the agent try again, with two exceptions:
 
-- After status 413, the agent sends the batch in smaller parts.
+- After status 413, the agent sends the batch in smaller parts. If a proxy refuses even a single record,
+  the agent keeps it and all after it, and says so. The proxy then needs a higher limit: up to 32 MB.
 - After status 400 with the JSON body of the server, it looks for the records that the server
   refuses, and sends the others. The refused ones go to files in the directory `refused` of
   `MINOBSERVE_DATA_DIR`, and a message on stderr has the name of the file and the reason. The same
