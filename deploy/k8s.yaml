@@ -18,6 +18,7 @@ kind: Secret
 metadata: { name: agent, namespace: minobserve }
 stringData:
   MINOBSERVE_USER: k8s
+  # without spaces
   MINOBSERVE_PASSWORD: change-me-too
 ---
 # Only the agents can reach the server. Add whatever else has to, such as an ingress controller.

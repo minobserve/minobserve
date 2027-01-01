@@ -77,8 +77,8 @@ berlin-3:a-long-random-password
 paris-1:another-one
 ```
 
-`MINOBSERVE_CLUSTERS` has the same without a file, with spaces between the clusters. It cannot change
-without a restart.
+`MINOBSERVE_CLUSTERS` has the same without a file, with spaces between the clusters, so a
+password in it cannot have spaces. It cannot change without a restart.
 
 The agents of a cluster get its name as `MINOBSERVE_USER`, and its password. No agent needs the main
 login, with which whoever has the device could read all logs.
