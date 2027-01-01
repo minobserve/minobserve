@@ -129,8 +129,10 @@ A [release](https://github.com/minobserve/minobserve/releases) has archives with
 images at `ghcr.io/minobserve`. To check that an archive or image was built here:
 
 ```sh
-gh attestation verify minobserve-agent-*.tar.gz --repo minobserve/minobserve
-gh attestation verify oci://ghcr.io/minobserve/minobserve-agent:VERSION --repo minobserve/minobserve
+gh attestation verify minobserve-agent-*.tar.gz --repo minobserve/minobserve \
+    --signer-workflow minobserve/minobserve/.github/workflows/release.yml --source-ref refs/heads/main
+gh attestation verify oci://ghcr.io/minobserve/minobserve-agent:VERSION --repo minobserve/minobserve \
+    --signer-workflow minobserve/minobserve/.github/workflows/release.yml --source-ref refs/heads/main
 ```
 
 Each `.cdx.json` lists the Rust packages in a program, and `THIRD-PARTY.txt.gz` has their licences. In an
@@ -148,6 +150,15 @@ To make one:
    draft. The job then stops before the images, and says what an admin has to run.
 4. When that job has passed, check the draft of the release, and publish it. Before, it has no archives.
    Publishing creates the tag, which only admins can do.
+
+If the job says that CI has not passed, a later merge may have cancelled it: run CI again for that commit, and
+then the job.
+
+If a release turns out to be faulty before it is published, reject the run that waits, delete the draft if
+there is one, and revert the pull request of the release. After the fix, prepare the same version again. If its
+images are at `ghcr.io` already, take the next version, since somebody may have them: after `0.1.0-rc.1` that
+is `0.1.0-rc.2`, with the same heading in the changelog, and after `0.1.0` it is `0.1.1`, with the heading
+`## 0.1.1, not released yet`.
 
 Without the workflow, `./version.py prepare VERSION` makes the same changes for a pull request of your own.
 
