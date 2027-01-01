@@ -185,10 +185,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let buffer = Buffer::open(config.data_dir.join("queue"), config.max_disk)?;
     let client = Client::new(&config)?;
     let refused = Refused::new(config.data_dir.join("refused"), config.max_disk / 16);
-    let delivery = Delivery {
-        client: &client,
-        refused: &refused,
-    };
+    let delivery = Delivery::new(&client, &refused);
     println!("Sending to {}", config.url);
     // a panic must not leave the agent half alive
     panic::set_hook(Box::new(|info| {
