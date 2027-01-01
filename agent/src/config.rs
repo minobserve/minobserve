@@ -67,13 +67,22 @@ fn pair(first: &str, second: &str) -> Result<Option<(String, String)>, String> {
 }
 
 /// Reads it like the HTTP client, which could otherwise fail only later, and then forever.
+fn is_address(url: &str) -> bool {
+    let Ok(uri) = url.parse::<Uri>() else {
+        return false;
+    };
+    let (Some(host), Some(authority)) = (uri.host(), uri.authority()) else {
+        return false;
+    };
+    // the library ignores a port that is no number
+    let has_port = !authority.as_str().ends_with(host);
+    matches!(uri.scheme_str(), Some("http" | "https"))
+        && !host.is_empty()
+        && (!has_port || uri.port_u16().is_some())
+}
+
 fn check_url(name: &str, url: &str) -> Result<(), String> {
-    let uri: Option<Uri> = url.parse().ok();
-    let is_valid = uri.is_some_and(|uri| {
-        matches!(uri.scheme_str(), Some("http" | "https"))
-            && uri.host().is_some_and(|host| !host.is_empty())
-    });
-    is_valid.then_some(()).ok_or(format!(
+    is_address(url).then_some(()).ok_or(format!(
         "{name}={url} has to be an address like https://example.com:5080"
     ))
 }
@@ -104,10 +113,10 @@ impl Config {
             labels: labels("MINOBSERVE_LABELS")?,
         };
         let address = format!("{}/{}/_json", config.url, config.stream);
-        check_url(
-            "The address from MINOBSERVE_URL, _ORG and _STREAM",
-            &address,
-        )?;
+        if !is_address(&address) {
+            let names = "MINOBSERVE_URL, _ORG and _STREAM";
+            return Err(format!("{names} give no valid address: {address}"));
+        }
         for target in &config.scrape {
             check_url("MINOBSERVE_SCRAPE", target)?;
         }
@@ -169,7 +178,7 @@ mod tests {
             "http://10.0.0.1:5080",
             "http://[::1]:5080",
         ] {
-            assert_eq!(check_url("A", url), Ok(()));
+            assert!(is_address(url), "{url}");
         }
         for url in [
             "example.com",
@@ -181,7 +190,7 @@ mod tests {
             "https://example .com",
             "http://a:b",
         ] {
-            assert!(check_url("A", url).is_err(), "{url}");
+            assert!(!is_address(url), "{url}");
         }
     }
 }
