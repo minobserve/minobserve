@@ -44,7 +44,7 @@ use tower_http::decompression::RequestDecompressionLayer;
 
 use crate::{
     clusters::{self, Clusters},
-    config::{Config, GATEWAY},
+    config::{Config, GATEWAY, Gateway},
     engine::{Data, Engine, Kept, Unwritten, clean_name, now},
     logins::{Attempts, Ended},
     metrics::{self, Labels, Metrics, Summary},
@@ -249,27 +249,57 @@ impl App {
         self.is_same(&format!("{user}\0{password}"), &right)
     }
 
-    /// The logins that can only write. They work however many others fail, so that nobody can
-    /// keep agents out.
-    fn cluster_login(&self, user: &str, password: &str) -> Option<Login> {
-        let right = self.clusters.as_ref()?.password(user)?;
-        self.is_same(password, &right)
-            .then(|| Login::Cluster(user.to_string()))
+    /// The logins that can only write, or nothing for every other name. Somebody who guesses can
+    /// keep out an agent only if it has the same address and has not sent anything yet.
+    fn writer_login(
+        &self,
+        address: IpAddr,
+        user: &str,
+        password: &str,
+        headers: &HeaderMap,
+    ) -> Option<Result<Login, Failure>> {
+        let clusters = self.clusters.as_ref();
+        let of_cluster = clusters.and_then(|clusters| clusters.password(user));
+        let gateway = self.config.gateway.as_ref().filter(|_| user == GATEWAY);
+        if of_cluster.is_none() && gateway.is_none() {
+            return None;
+        }
+        let attempts = &self.attempts;
+        if attempts.is_blocked(address, Some(user)) && !attempts.is_known(address, user) {
+            attempts.report(address, user);
+            return Some(Err(too_many_tries()));
+        }
+        let is_cluster = of_cluster.is_some_and(|right| self.is_same(password, &right));
+        let is_gateway = gateway.is_some_and(|gateway| self.is_same(password, &gateway.password));
+        if !is_cluster && !is_gateway {
+            let is_blocked = attempts.is_blocked(address, Some(user));
+            attempts.failed(address, Some(user));
+            attempts.report(address, user);
+            return Some(Err(if is_blocked {
+                too_many_tries()
+            } else {
+                is_wrong()
+            }));
+        }
+        attempts.worked(address, user);
+        let login = match gateway.filter(|_| !is_cluster) {
+            Some(gateway) => named_by(gateway, headers).map(Login::Cluster),
+            None => Some(Login::Cluster(user.to_string())),
+        };
+        Some(login.ok_or_else(is_wrong))
     }
 
     fn main_login(&self, address: IpAddr, user: &str, password: &str) -> Result<Login, Failure> {
-        if self.attempts.is_blocked(address) {
+        if self.attempts.is_blocked(address, None) {
             self.attempts.report(address, user);
-            let message = "Too many wrong passwords. Try again in a minute".to_string();
-            return Err(Failure(StatusCode::TOO_MANY_REQUESTS, message));
+            return Err(too_many_tries());
         }
         if self.is_main(user, password) {
             return Ok(Login::Main);
         }
-        self.attempts.failed(address);
+        self.attempts.failed(address, None);
         self.attempts.report(address, user);
-        let message = "The name or password is wrong".to_string();
-        Err(Failure(StatusCode::UNAUTHORIZED, message))
+        Err(is_wrong())
     }
 
     /// The address of the client, as far as it is known.
@@ -282,21 +312,6 @@ impl App {
         });
         let peer = extensions.get().map(|Peer(address)| *address);
         named.or(peer).unwrap_or(Ipv4Addr::UNSPECIFIED.into())
-    }
-
-    /// The cluster that a gateway names, if this is the login of the gateway.
-    fn gateway_login(&self, user: &str, password: &str, headers: &HeaderMap) -> Option<Login> {
-        let gateway = self.config.gateway.as_ref()?;
-        if user != GATEWAY || !self.is_same(password, &gateway.password) {
-            return None;
-        }
-        let mut names = headers.get_all(&gateway.header).iter();
-        // a second one can come from a client, through a gateway that only adds its own
-        let (Some(name), None) = (names.next(), names.next()) else {
-            return None;
-        };
-        let name = name.to_str().ok().filter(|name| clusters::is_name(name))?;
-        Some(Login::Cluster(name.to_string()))
     }
 
     fn session(&self) -> String {
@@ -339,11 +354,31 @@ impl App {
         let decoded = String::from_utf8(decoded).unwrap_or_default();
         let (user, password) = decoded.split_once(':').ok_or_else(please_log_in)?;
         let address = self.address(headers, request.extensions());
-        let login = self.cluster_login(user, password);
-        let login = login.or_else(|| self.gateway_login(user, password, headers));
+        let login = self.writer_login(address, user, password, headers);
         // every other name gets the same replies, so that nobody can find out the right one
-        login.map_or_else(|| self.main_login(address, user, password), Ok)
+        login.unwrap_or_else(|| self.main_login(address, user, password))
     }
+}
+
+fn too_many_tries() -> Failure {
+    let message = "Too many wrong passwords. Try again in a minute".to_string();
+    Failure(StatusCode::TOO_MANY_REQUESTS, message)
+}
+
+fn is_wrong() -> Failure {
+    let message = "The name or password is wrong".to_string();
+    Failure(StatusCode::UNAUTHORIZED, message)
+}
+
+/// The cluster that a gateway names.
+fn named_by(gateway: &Gateway, headers: &HeaderMap) -> Option<String> {
+    let mut names = headers.get_all(&gateway.header).iter();
+    // a second one can come from a client, through a gateway that only adds its own
+    let (Some(name), None) = (names.next(), names.next()) else {
+        return None;
+    };
+    let name = name.to_str().ok().filter(|name| clusters::is_name(name));
+    name.map(String::from)
 }
 
 async fn main_only(
@@ -446,12 +481,17 @@ async fn protect(mut response: Response) -> Response {
         (header::REFERRER_POLICY, "same-origin"),
         (
             header::CONTENT_SECURITY_POLICY,
-            "frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'",
+            "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' \
+             'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; \
+             base-uri 'self'; form-action 'self'",
         ),
     ] {
         let value = HeaderValue::from_static(value);
         response.headers_mut().insert(name, value);
     }
+    // what is not a file of the UI can have records
+    let cache = response.headers_mut().entry(header::CACHE_CONTROL);
+    cache.or_insert(HeaderValue::from_static("no-store"));
     response
 }
 
@@ -1037,7 +1077,6 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::config::Gateway;
 
     #[tokio::test(flavor = "multi_thread")]
     async fn takes_requests_with_the_headers_of_vector() {
@@ -1079,7 +1118,7 @@ mod tests {
     async fn a_cluster_can_only_write_as_itself() {
         let dir = tempfile::tempdir().unwrap();
         let list = dir.path().join("clusters");
-        std::fs::write(&list, "berlin:b\nparis:p\n").unwrap();
+        std::fs::write(&list, "berlin:berlin-secret\nparis:paris-secret\n").unwrap();
         let mut config = Config::for_test(dir.path());
         config.clusters_file = Some(list);
         let engine = Engine::open(config.clone()).await.unwrap();
@@ -1096,10 +1135,10 @@ mod tests {
         let logs = br#"[{"n":1,"Cluster":"paris"},{"n":2}]"#.to_vec();
         let uri = "/api/o/s/_json";
         assert_eq!(
-            send("POST", uri, "berlin:b", logs.clone()).await,
+            send("POST", uri, "berlin:berlin-secret", logs.clone()).await,
             StatusCode::OK
         );
-        for login in ["berlin:p", "rome:", "berlin:", "berlin", "u:b"] {
+        for login in ["berlin:paris-secret", "rome:", "berlin:", "berlin", "u:b"] {
             let status = send("POST", uri, login, logs.clone()).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{login}");
         }
@@ -1121,7 +1160,7 @@ mod tests {
         let body = metrics::encode_for_test(&chunk);
         let uri = "/api/o/prometheus/api/v1/write";
         assert_eq!(
-            send("POST", uri, "paris:p", body).await,
+            send("POST", uri, "paris:paris-secret", body).await,
             StatusCode::NO_CONTENT
         );
 
@@ -1132,13 +1171,13 @@ mod tests {
             ("GET", "/api/o/prometheus/api/v1/query?query=m"),
             ("GET", "/api/o/prometheus/api/v1/labels"),
         ] {
-            let status = send(method, uri, "berlin:b", vec![]).await;
+            let status = send(method, uri, "berlin:berlin-secret", vec![]).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
             let status = send(method, uri, "x:y", vec![]).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
         }
-        let form = br#"{"name":"berlin","password":"b"}"#.to_vec();
-        let status = send("POST", "/auth/login", "berlin:b", form).await;
+        let form = br#"{"name":"berlin","password":"berlin-secret"}"#.to_vec();
+        let status = send("POST", "/auth/login", "berlin:berlin-secret", form).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
@@ -1168,6 +1207,7 @@ mod tests {
             let reply = send(&app1, request, &body).await;
             assert_eq!(reply.status(), StatusCode::OK);
             assert_eq!(reply.headers()[header::X_FRAME_OPTIONS], "DENY");
+            assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
             let cookie = reply.headers()[header::SET_COOKIE].to_str().unwrap();
             cookie.to_string()
         };
@@ -1194,7 +1234,7 @@ mod tests {
     async fn wrong_passwords_do_not_keep_agents_out() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::for_test(dir.path());
-        std::fs::write(dir.path().join("clusters"), "berlin:b\n").unwrap();
+        std::fs::write(dir.path().join("clusters"), "berlin:berlin-secret\n").unwrap();
         config.clusters_file = Some(dir.path().join("clusters"));
         config.client_ip_header = Some(HeaderName::from_static("x-real-ip"));
         let engine = Engine::open(config.clone()).await.unwrap();
@@ -1238,7 +1278,7 @@ mod tests {
                 assert_eq!(status, expected, "{name} {n}");
             }
         }
-        for (login, expected) in [("u:p", blocked), ("berlin:b", StatusCode::OK)] {
+        for (login, expected) in [("u:p", blocked), ("berlin:berlin-secret", StatusCode::OK)] {
             let login = format!("Basic {}", BASE64_STANDARD.encode(login));
             let request = axum::http::Request::post("/api/o/s/_json")
                 .header(header::AUTHORIZATION, login)
@@ -1248,12 +1288,65 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn nobody_can_guess_the_password_of_a_cluster() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::for_test(dir.path());
+        config.clusters = Some("berlin:berlin-secret paris:paris-secret".into());
+        config.gateway = Some(Gateway {
+            password: "gateway-secret".into(),
+            header: HeaderName::from_static("x-mo-cluster"),
+        });
+        config.client_ip_header = Some(HeaderName::from_static("x-real-ip"));
+        let engine = Engine::open(config.clone()).await.unwrap();
+        let app = app(engine, config).unwrap();
+        let write = async |address: &str, login: &str| {
+            let request = axum::http::Request::post("/api/o/s/_json")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Basic {}", BASE64_STANDARD.encode(login)),
+                )
+                .header("x-mo-cluster", "rome")
+                .header("x-real-ip", address);
+            send(&app, request, "{}").await.status()
+        };
+        let (ok, wrong) = (StatusCode::OK, StatusCode::UNAUTHORIZED);
+        let blocked = StatusCode::TOO_MANY_REQUESTS;
+        assert_eq!(write("10.0.0.1", "berlin:berlin-secret").await, ok);
+        let expected = [[wrong; 10], [blocked; 10]].concat();
+        for (address, name) in [("1", "berlin"), ("2", "berlin"), ("2", "gateway")] {
+            for (n, expected) in expected.iter().enumerate() {
+                let status = write(&format!("10.0.0.{address}"), &format!("{name}:{n}")).await;
+                assert_eq!(status, *expected);
+            }
+        }
+        // the right one tells nothing to somebody who guesses, but an agent goes on
+        assert_eq!(write("10.0.0.2", "berlin:berlin-secret").await, blocked);
+        assert_eq!(write("10.0.0.2", "gateway:gateway-secret").await, blocked);
+        assert_eq!(write("10.0.0.1", "berlin:berlin-secret").await, ok);
+        // neither others at the same address nor the same login from elsewhere have to wait
+        assert_eq!(write("10.0.0.2", "paris:paris-secret").await, ok);
+        assert_eq!(write("10.0.0.2", "u:p").await, ok);
+        assert_eq!(write("10.0.0.3", "berlin:berlin-secret").await, ok);
+        assert_eq!(write("10.0.0.3", "gateway:gateway-secret").await, ok);
+    }
+
+    #[test]
+    fn the_page_can_run_with_its_policy() {
+        let page = include_str!("../../web/index.html");
+        let scripts = page.matches("<script").count();
+        let files = page
+            .matches(r#"<script type="module" src="assets/"#)
+            .count();
+        assert_eq!((scripts, files), (1, 1));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_cluster_can_use_up_only_its_own_quota() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::for_test(dir.path());
         std::fs::write(
             dir.path().join("clusters"),
-            "berlin:b\nparis:p\nrome:r\noslo:o\n",
+            "berlin:berlin-secret\nparis:paris-secret\nrome:rome-secret1\noslo:oslo-secret1\n",
         )
         .unwrap();
         config.clusters_file = Some(dir.path().join("clusters"));
@@ -1268,23 +1361,30 @@ mod tests {
             send(&app, request, body).await.status()
         };
         let long = format!(r#"{{"message":"{}"}}"#, "x".repeat(2000));
-        assert_eq!(write("berlin:b", "{").await, StatusCode::BAD_REQUEST);
-        assert_eq!(write("berlin:b", &long).await, StatusCode::OK);
+        assert_eq!(
+            write("berlin:berlin-secret", "{").await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(write("berlin:berlin-secret", &long).await, StatusCode::OK);
         let used_up = StatusCode::TOO_MANY_REQUESTS;
-        assert_eq!(write("berlin:b", "{}").await, used_up);
-        for login in ["paris:p", "u:p", "u:p"] {
+        assert_eq!(write("berlin:berlin-secret", "{}").await, used_up);
+        for login in ["paris:paris-secret", "u:p", "u:p"] {
             assert_eq!(write(login, &long).await, StatusCode::OK);
         }
         // a client that hangs up before the reply
         let all = app.memory.available_permits();
-        let hung_up = tokio::time::timeout(Duration::from_millis(100), write("rome:r", &long));
+        let hung_up = tokio::time::timeout(
+            Duration::from_millis(100),
+            write("rome:rome-secret1", &long),
+        );
         assert!(hung_up.await.is_err());
         assert!(app.memory.available_permits() < all);
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(app.memory.available_permits(), all);
-        assert_eq!(write("rome:r", "{}").await, used_up);
+        assert_eq!(write("rome:rome-secret1", "{}").await, used_up);
         // agents that send at the same time
-        let replies = futures::future::join_all([&long; 4].map(|long| write("oslo:o", long)));
+        let replies =
+            futures::future::join_all([&long; 4].map(|long| write("oslo:oslo-secret1", long)));
         let replies = replies.await;
         assert_eq!(replies.iter().filter(|s| **s == StatusCode::OK).count(), 1);
     }
@@ -1413,7 +1513,7 @@ mod tests {
         let engine = Engine::open(config.clone()).await.unwrap();
         let without = router(engine.clone(), config.clone()).unwrap();
         config.gateway = Some(Gateway {
-            password: "g".into(),
+            password: "gateway-secret".into(),
             header: HeaderName::from_static("x-mo-cluster"),
         });
         let with = router(engine.clone(), config).unwrap();
@@ -1428,25 +1528,31 @@ mod tests {
         };
         let uri = "/api/o/s/_json";
         assert_eq!(
-            send(&with, uri, "gateway:g", &["berlin-3"]).await,
+            send(&with, uri, "gateway:gateway-secret", &["berlin-3"]).await,
             StatusCode::OK
         );
         // the main login has no cluster, whatever the header says
         assert_eq!(send(&with, uri, "u:p", &["paris"]).await, StatusCode::OK);
         for (router, login, names) in [
-            (&without, "gateway:g", &["berlin-3"][..]),
+            (&without, "gateway:gateway-secret", &["berlin-3"][..]),
             (&with, "gateway:x", &["berlin-3"]),
             (&with, "berlin-3:g", &["berlin-3"]),
-            (&with, "gateway:g", &[]),
-            (&with, "gateway:g", &[""]),
-            (&with, "gateway:g", &["paris", "berlin-3"]),
-            (&with, "gateway:g", &["paris, berlin-3"]),
-            (&with, "gateway:g", &["CN=berlin-3"]),
+            (&with, "gateway:gateway-secret", &[]),
+            (&with, "gateway:gateway-secret", &[""]),
+            (&with, "gateway:gateway-secret", &["paris", "berlin-3"]),
+            (&with, "gateway:gateway-secret", &["paris, berlin-3"]),
+            (&with, "gateway:gateway-secret", &["CN=berlin-3"]),
         ] {
             let status = send(router, uri, login, names).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{login} {names:?}");
         }
-        let status = send(&with, "/api/o/_query", "gateway:g", &["berlin-3"]).await;
+        let status = send(
+            &with,
+            "/api/o/_query",
+            "gateway:gateway-secret",
+            &["berlin-3"],
+        )
+        .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
 
         let stream = engine.log_stream("o", "s").unwrap();

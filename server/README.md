@@ -53,9 +53,9 @@ arrive twice.
 - The names of streams and fields stay in the memory, and those of one cluster can need 8 MB: about
   500 streams, or 7,000 fields with a column. Beyond that, new fields work as before but are not
   listed, and a write into a new stream gets the status 429. All clusters together have 64 MB, of which
-  the main login can use half. A
-  stream without records, such as after the age limit, goes away.
-- A cluster can describe about 5,000 metrics, in 1 KB each. It cannot change what others say.
+  the main login can use half. A stream without records, such as after the age limit, goes away.
+- A cluster can describe about 5,000 metrics with short texts, or 900 with the longest, which has 1 KB.
+  It cannot change what others say.
 - A request can have 32 MB after decompression, and its records can need 64 MB of memory. Otherwise
   the reply has status 413, and the client has to send fewer records at once.
 - All requests together can need about 100 MB, and those of one login two thirds of it. Beyond that they
@@ -71,9 +71,13 @@ arrive twice.
 ## Logins and connections
 
 - An address can try 10 wrong names or passwords, and one more every 6 seconds. After that it gets
-  status 429, also for the main login. Failed logins are in the log of the server. The right logins of
-  clusters always work, so that nobody can keep agents out by failing on purpose. Give them long random
-  passwords.
+  status 429. An IPv6 network counts as one address, and a /48 together can try 100. Failed logins are in
+  the log of the server.
+- The tries for the main login and for each cluster are counted apart. The login of a cluster goes on
+  working at an address from which it has worked before, so that nobody can keep agents out by failing
+  on purpose.
+- The password of a cluster, and that of a gateway, needs 12 characters. Take long random ones, such as
+  from `openssl rand -hex 16`. The server does not start with a password of the examples.
 - Behind a proxy, all clients have the address of the proxy. With `MINOBSERVE_CLIENT_IP_HEADER`, the
   server takes it from this header, such as `X-Real-IP`. The proxy has to set it in each request, since
   otherwise a client can choose its address.

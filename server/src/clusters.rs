@@ -27,6 +27,8 @@ use std::{
 
 use serde_json::{Map, Value};
 
+use crate::logins::problem_of;
+
 /// The field of a log record and the label of a metric with the name of the cluster.
 pub const CLUSTER: &str = "cluster";
 
@@ -65,11 +67,14 @@ fn parse(text: &str, user: &str) -> Result<BTreeMap<String, String>, String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let problem = |text| format!("line {}: {text}", index + 1);
+        let problem = |text: &str| format!("line {}: {text}", index + 1);
         let (name, password) = line
             .split_once(':')
             .filter(|(_, password)| !password.is_empty())
             .ok_or_else(|| problem("it has to be like name:password"))?;
+        if let Some(weak) = problem_of(password) {
+            return Err(problem(&weak));
+        }
         if !is_name(name) {
             return Err(problem("a name has up to 255 letters, digits and -_. only"));
         }
@@ -167,30 +172,54 @@ mod tests {
     fn follows_its_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("clusters");
-        fs::write(&path, "# all\n\nberlin-3:a:b\n").unwrap();
+        fs::write(&path, "# all\n\nberlin-3:a:b-secret-123\n").unwrap();
         let clusters = Clusters::open(path.clone(), "admin").unwrap();
-        assert_eq!(clusters.password("berlin-3").as_deref(), Some("a:b"));
-        fs::write(&path, "paris:secret\nberlin-3:new\n").unwrap();
-        assert_eq!(clusters.password("berlin-3").as_deref(), Some("new"));
-        fs::write(&path, "paris:secret\nbroken\n").unwrap();
-        assert_eq!(clusters.password("berlin-3").as_deref(), Some("new"));
-        fs::write(&path, "paris:secret\n").unwrap();
+        assert_eq!(
+            clusters.password("berlin-3").as_deref(),
+            Some("a:b-secret-123")
+        );
+        fs::write(&path, "paris:secret-12345\nberlin-3:new-password\n").unwrap();
+        assert_eq!(
+            clusters.password("berlin-3").as_deref(),
+            Some("new-password")
+        );
+        fs::write(&path, "paris:secret-12345\nbroken\n").unwrap();
+        assert_eq!(
+            clusters.password("berlin-3").as_deref(),
+            Some("new-password")
+        );
+        fs::write(&path, "paris:secret-12345\n").unwrap();
         assert!(clusters.password("berlin-3").is_none() && clusters.password("paris").is_some());
     }
 
     #[test]
     fn needs_no_file() {
-        let clusters =
-            Clusters::from_text("# all of them\nberlin-3:a:b paris:c\n", "admin").unwrap();
-        assert_eq!(clusters.password("berlin-3").as_deref(), Some("a:b"));
-        assert_eq!(clusters.password("paris").as_deref(), Some("c"));
+        let clusters = Clusters::from_text(
+            "# all of them\nberlin-3:a:b-secret-123 paris:c-secret-123\n",
+            "admin",
+        )
+        .unwrap();
+        assert_eq!(
+            clusters.password("berlin-3").as_deref(),
+            Some("a:b-secret-123")
+        );
+        assert_eq!(clusters.password("paris").as_deref(), Some("c-secret-123"));
         assert!(clusters.password("rome").is_none());
-        assert!(Clusters::from_text("admin:x", "admin").is_err());
+        assert!(Clusters::from_text("admin:x-secret-123", "admin").is_err());
     }
 
     #[test]
     fn mistakes_do_not_show_the_password() {
-        for text in ["a:pw\na:pw", "admin:pw", "a b:pw", ":pw", "pw", "a:"] {
+        for text in [
+            "a:pw-secret-123\na:pw-secret-123",
+            "admin:pw-secret-123",
+            "a b:pw-secret-123",
+            ":pw",
+            "pw",
+            "a:",
+            "a:pw",
+            "a:pw-change-me-1",
+        ] {
             let error = parse(text, "admin").unwrap_err();
             assert!(
                 error.starts_with("line ") && !error.contains("pw"),

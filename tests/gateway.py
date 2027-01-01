@@ -140,7 +140,7 @@ try:
     os.chmod(work, 0o755)
 
     start("server", {"MINOBSERVE_USER": "admin", "MINOBSERVE_PASSWORD": "secret", "MINOBSERVE_PORT": str(SERVER),
-                     "MINOBSERVE_DATA_DIR": f"{work}/data", "MINOBSERVE_GATEWAY_PASSWORD": "g"})
+                     "MINOBSERVE_DATA_DIR": f"{work}/data", "MINOBSERVE_GATEWAY_PASSWORD": "gateway-secret"})
     config = f"{root}/deploy/gateway/" + {"nginx": "nginx.conf.template", "haproxy": "haproxy.cfg"}[kind]
     with open(config) as file:
         text = file.read()
@@ -151,7 +151,7 @@ try:
     with open(f"{work}/config/{os.path.basename(config).replace('nginx.conf', 'default.conf')}", "w") as file:
         file.write(text.replace(*port))
     target = {"nginx": "/etc/nginx/templates", "haproxy": "/usr/local/etc/haproxy"}[kind]
-    login = base64.b64encode(b"gateway:g").decode()
+    login = base64.b64encode(b"gateway:gateway-secret").decode()
     log = open(f"{work}/gateway.log", "w")
     processes.append(subprocess.Popen(
         ["docker", "run", "--rm", "--name", container, "--network", "host", "-e", f"GATEWAY_LOGIN={login}",

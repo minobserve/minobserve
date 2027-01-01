@@ -209,7 +209,7 @@ def missing():
 
 os.mkdir(work + "/logs")
 with open(work + "/clusters", "w") as clusters:
-    clusters.write(f"{CLUSTER}:c\n")
+    clusters.write(f"{CLUSTER}:cluster-secret\n")
 server = Program("server", 400, {
     "MINOBSERVE_PORT": str(PORT), "MINOBSERVE_ADDR": "127.0.0.1", "MINOBSERVE_MEMORY_MB": "1",
     "MINOBSERVE_FLUSH_SECONDS": "5", "MINOBSERVE_CLUSTERS_FILE": work + "/clusters",
@@ -219,7 +219,7 @@ agent = Program("agent", 48, {
     "MINOBSERVE_URL": URL, "MINOBSERVE_LOGS": work + "/logs/*.log", "MINOBSERVE_INTERVAL": "1",
     "MINOBSERVE_SCRAPE": f"http://127.0.0.1:{METRICS_PORT}/metrics",
     "MINOBSERVE_SCRAPE_INTERVAL": "1", "MINOBSERVE_LABELS": "cluster=other",
-    "MINOBSERVE_USER": CLUSTER, "MINOBSERVE_PASSWORD": "c",
+    "MINOBSERVE_USER": CLUSTER, "MINOBSERVE_PASSWORD": "cluster-secret",
 })
 metrics = http.server.ThreadingHTTPServer(("127.0.0.1", METRICS_PORT), Metrics)
 threading.Thread(target=metrics.serve_forever, daemon=True).start()

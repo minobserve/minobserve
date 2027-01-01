@@ -32,5 +32,7 @@ add_hash() {
 wasm=$(add_hash minobserve_web_bg.wasm)
 script=$(add_hash minobserve_web.js)
 style=$(add_hash style.css)
-sed -e "s/STYLE/$style/" -e "s/SCRIPT/$script/" -e "s/WASM\"/$wasm\"/" index.html > "$dist/index.html"
+sed -e "s/SCRIPT/$script/" -e "s/WASM/$wasm/" start.js > "$dist/assets/start.js"
+start=$(add_hash start.js)
+sed -e "s/STYLE/$style/" -e "s/START/$start/" index.html > "$dist/index.html"
 du -sh "$dist"
