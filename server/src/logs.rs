@@ -145,15 +145,20 @@ fn json_of<'a>(chunks: &'a Chunks, (_, chunk, row): &Place) -> &'a str {
     &chunks[*chunk as usize].rows[*row as usize].1
 }
 
-/// Neighbours that go into one batch, which has a limited number of rows and bytes.
+/// Neighbours that go into one batch. It has more than [`BATCH_BYTES`] only if it is one record.
 fn split<T>(rows: &[T], size: impl Fn(&T) -> usize) -> Vec<Range<usize>> {
     let (mut parts, mut start, mut bytes) = (vec![], 0, 0);
     for (index, row) in rows.iter().enumerate() {
-        bytes += size(row);
-        if index + 1 - start == BATCH_ROWS || bytes >= BATCH_BYTES || index + 1 == rows.len() {
-            parts.push(start..index + 1);
-            (start, bytes) = (index + 1, 0);
+        let size = size(row);
+        let is_full = index - start == BATCH_ROWS || bytes + size > BATCH_BYTES;
+        if is_full && index > start {
+            parts.push(start..index);
+            (start, bytes) = (index, 0);
         }
+        bytes += size;
+    }
+    if start < rows.len() {
+        parts.push(start..rows.len());
     }
     parts
 }
@@ -402,10 +407,11 @@ impl Logs {
         };
         let summary = Arc::new(Mutex::new(Summary::new(info.start, info.end)));
         let (adding, chunks) = (summary.clone(), chunks.clone());
-        let (names, batches) = match rows.len() * fields.len() <= MAX_VALUES {
-            true => to_slices(&chunks, &rows, fields),
-            false => to_batches(chunks, rows, fields),
-        };
+        let (names, batches) =
+            match raw <= 2 * BATCH_BYTES && rows.len() * fields.len() <= MAX_VALUES {
+                true => to_slices(&chunks, &rows, fields),
+                false => to_batches(chunks, rows, fields),
+            };
         let schema = schema.project(&names)?;
         let batches = batches.map(move |batch| {
             adding.lock().unwrap().add(&batch);
@@ -512,5 +518,29 @@ impl Logs {
         };
         self.table.publish(self.table.commit(change).await?);
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batches_have_a_limited_size() {
+        const MB: usize = 1 << 20;
+        let split = |sizes: &[usize]| -> Vec<usize> {
+            let parts = split(sizes, |size| *size);
+            assert!(parts.iter().flat_map(Clone::clone).eq(0..sizes.len()));
+            parts.iter().map(ExactSizeIterator::len).collect()
+        };
+        assert!(split(&[]).is_empty());
+        assert_eq!(split(&[7 * MB, 7 * MB]), [1, 1]);
+        assert_eq!(split(&[4 * MB, 4 * MB, 1]), [2, 1]);
+        assert_eq!(split(&[1, 30 * MB, 1, 1]), [1, 1, 2]);
+        assert_eq!(split(&[30 * MB]), [1]);
+        assert_eq!(
+            split(&vec![9; 2 * BATCH_ROWS + 1]),
+            [BATCH_ROWS, BATCH_ROWS, 1]
+        );
     }
 }
