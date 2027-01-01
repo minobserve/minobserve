@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{env, path::PathBuf, str::FromStr, time::Duration};
+use std::{env, num::NonZeroUsize, path::PathBuf, str::FromStr, time::Duration};
 
 use axum::http::HeaderName;
 
@@ -33,6 +33,8 @@ pub struct Gateway {
     pub header: HeaderName,
 }
 
+const MAX_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub addr: String,
@@ -46,7 +48,7 @@ pub struct Config {
     pub gateway: Option<Gateway>,
     /// Where a proxy in front of the server puts the address of the client.
     pub client_ip_header: Option<HeaderName>,
-    pub max_connections: u64,
+    pub max_connections: NonZeroUsize,
     /// How long a write waits for others to share its fsync.
     pub sync_delay: Duration,
     /// How much may be only in memory and the log before it is written to files.
@@ -69,7 +71,7 @@ fn number<T: FromStr>(name: &str, default: T) -> Result<T, String> {
     match var(name) {
         Some(value) => value
             .parse()
-            .map_err(|_| format!("{name}={value} is not a number")),
+            .map_err(|_| format!("{name}={value} is not a valid number")),
         None => Ok(default),
     }
 }
@@ -130,7 +132,7 @@ impl Config {
                 .into(),
             gateway: gateway(&user)?,
             client_ip_header: client_ip_header.transpose()?,
-            max_connections: number("MINOBSERVE_MAX_CONNECTIONS", 1024)?,
+            max_connections: number::<NonZeroUsize>("MINOBSERVE_MAX_CONNECTIONS", MAX_CONNECTIONS)?,
             user,
             password: required("MINOBSERVE_PASSWORD")?,
             clusters_file: var("MINOBSERVE_CLUSTERS_FILE").map(PathBuf::from),
@@ -158,7 +160,7 @@ impl Config {
             clusters: None,
             gateway: None,
             client_ip_header: None,
-            max_connections: 1024,
+            max_connections: MAX_CONNECTIONS,
             sync_delay: Duration::ZERO,
             memory_limit: 16 << 20,
             flush_interval: Duration::from_secs(600),

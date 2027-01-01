@@ -162,6 +162,8 @@ try:
     assert call("api/organizations", "berlin-3:b")[0] == 403
     assert call("api/organizations", "admin:secret")[0] == 200
     assert b"minobserve" in call("web/")[1]
+    for probe in ("healthz", "writez"):
+        assert call(probe)[0] == 200, probe
 
     for round in range(3):
         old = containers()

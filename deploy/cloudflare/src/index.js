@@ -134,7 +134,7 @@ export class Server extends DurableObject {
 	}
 }
 
-const PATHS = /^\/($|web($|\/)|api\/|auth\/login$|config\/logout$|healthz$)/;
+const PATHS = /^\/($|web($|\/)|api\/|auth\/login$|config\/logout$|(health|write)z$)/;
 
 export default {
 	async fetch(request, env) {
