@@ -16,9 +16,9 @@
 //! The HTTP API, whose addresses for writing are those of OpenObserve.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -57,9 +57,15 @@ const SESSION_SECONDS: i64 = 7 * 86_400;
 const MAX_BODY: usize = 32 << 20;
 /// Enough for the largest request, as its body and then as records.
 const WRITE_MEMORY: usize = MAX_BODY + MAX_CHUNK + (2 << 10);
+/// How much of it the requests of one login can have, so that none keeps the others out.
+const LOGIN_MEMORY: usize = MAX_CHUNK + (2 << 10);
+/// One login cannot have them all.
 const PARSERS: usize = 2;
 /// How long a client can send nothing in the middle of a request.
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
+/// The time for a body, and a second more for each so many bytes of it.
+const BODY_TIME: Duration = Duration::from_secs(60);
+const BODY_SPEED: usize = 16 << 10;
 const MAX_ROWS: usize = 100_000;
 
 #[derive(RustEmbed)]
@@ -76,10 +82,46 @@ struct App {
     memory: Arc<Semaphore>,
     /// How many of them can be parsed at once.
     parsers: Arc<Semaphore>,
+    shares: Arc<Mutex<HashMap<Login, Arc<Share>>>>,
+}
+
+/// What the requests of one login can have at most.
+struct Share {
+    memory: Arc<Semaphore>,
+    parsers: Arc<Semaphore>,
+}
+
+/// Memory for a request, both of its login and of all.
+struct Reserved {
+    share: Arc<Share>,
+    own: OwnedSemaphorePermit,
+    all: OwnedSemaphorePermit,
+}
+
+impl Reserved {
+    fn new(app: &App, share: Arc<Share>, bytes: usize) -> Result<Self, Failure> {
+        let size = (bytes >> 10) as u32 + 1;
+        let take = |memory: &Arc<Semaphore>| memory.clone().try_acquire_many_owned(size);
+        let (Ok(own), Ok(all)) = (take(&share.memory), take(&app.memory)) else {
+            return Err(is_busy());
+        };
+        Ok(Self { share, own, all })
+    }
+
+    /// Has enough for so many bytes from now on.
+    fn grow(&mut self, app: &App, bytes: usize) -> Result<(), Failure> {
+        let missing = (bytes >> 10) + 1 - self.all.num_permits();
+        if missing > 0 {
+            let more = Self::new(app, self.share.clone(), (missing - 1) << 10)?;
+            self.own.merge(more.own);
+            self.all.merge(more.all);
+        }
+        Ok(())
+    }
 }
 
 /// Who sends a request.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum Login {
     Main,
     /// Can only write, and only as this cluster.
@@ -130,6 +172,7 @@ fn app(engine: Arc<Engine>, config: Config) -> io::Result<App> {
         config: Arc::new(config),
         memory: Arc::new(Semaphore::new(WRITE_MEMORY >> 10)),
         parsers: Arc::new(Semaphore::new(PARSERS)),
+        shares: Arc::default(),
     })
 }
 
@@ -357,18 +400,32 @@ impl From<Refused> for Failure {
 }
 
 impl App {
-    fn reserve(&self, bytes: usize) -> Result<OwnedSemaphorePermit, Failure> {
-        let size = (bytes >> 10) as u32 + 1;
-        let permit = self.memory.clone().try_acquire_many_owned(size);
-        permit.map_err(|_| is_busy())
+    fn share(&self, login: &Login) -> Arc<Share> {
+        let mut shares = self.shares.lock().unwrap();
+        // those that no request uses any more
+        shares.retain(|_, share| Arc::strong_count(share) > 1);
+        let share = shares.entry(login.clone()).or_insert_with(|| {
+            Arc::new(Share {
+                memory: Arc::new(Semaphore::new(LOGIN_MEMORY >> 10)),
+                parsers: Arc::new(Semaphore::new(PARSERS - 1)),
+            })
+        });
+        share.clone()
+    }
+
+    fn reserve(&self, login: &Login, bytes: usize) -> Result<Reserved, Failure> {
+        Reserved::new(self, self.share(login), bytes)
     }
 
     /// Reads a body, with its place in the memory that all requests share.
-    async fn read(&self, body: Body) -> Result<(Vec<u8>, OwnedSemaphorePermit), Failure> {
-        let (mut bytes, mut permit) = (vec![], self.reserve(0)?);
+    async fn read(&self, login: &Login, body: Body) -> Result<(Vec<u8>, Reserved), Failure> {
+        let (mut bytes, mut reserved) = (vec![], self.reserve(login, 0)?);
+        let start = std::time::Instant::now();
         let mut stream = body.into_data_stream();
         loop {
-            let part = tokio::time::timeout(BODY_TIMEOUT, stream.next()).await;
+            let end = start + BODY_TIME + Duration::from_secs((bytes.len() / BODY_SPEED) as u64);
+            let wait = end.saturating_duration_since(std::time::Instant::now());
+            let part = tokio::time::timeout(wait.min(BODY_TIMEOUT), stream.next()).await;
             let part = part.map_err(|_| {
                 Failure(
                     StatusCode::REQUEST_TIMEOUT,
@@ -376,40 +433,38 @@ impl App {
                 )
             })?;
             let Some(part) = part else {
-                return Ok((bytes, permit));
+                return Ok((bytes, reserved));
             };
             let part = part.map_err(|e| bad_request(format!("The body cannot be read: {e}")))?;
             if bytes.len() + part.len() > MAX_BODY {
                 return Err(Refused::TooLarge.into());
             }
             bytes.extend_from_slice(&part);
-            let missing = (bytes.len() >> 10) + 1 - permit.num_permits();
-            if missing > 0 {
-                permit.merge(self.reserve((missing - 1) << 10)?);
-            }
+            reserved.grow(self, bytes.len())?;
         }
     }
 
-    /// Reads and parses a body, on a thread that no other request needs. The permit is for the
-    /// memory of the result.
+    /// Reads and parses a body, on a thread that no other request needs. Also returns the memory
+    /// that is reserved for the result.
     async fn parse<T: Send + 'static>(
         &self,
+        login: &Login,
         body: Body,
         parse: impl FnOnce(Vec<u8>) -> Result<(T, usize), Refused> + Send + 'static,
-    ) -> Result<(T, OwnedSemaphorePermit), Failure> {
-        let (body, permit) = self.read(body).await?;
+    ) -> Result<(T, Reserved), Failure> {
+        let (body, reserved) = self.read(login, body).await?;
+        let own = reserved.share.parsers.clone().acquire_owned().await;
         let parser = self.parsers.clone().acquire_owned().await;
-        let parser = parser.expect("it is never closed");
         // it goes on without the client, so it has to hold the permits
         let parsing = tokio::task::spawn_blocking(move || {
-            let _held = (permit, parser);
+            let _held = (reserved, own, parser);
             parse(body)
         });
         let parsed = parsing
             .await
             .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let (value, bytes) = parsed?;
-        Ok((value, self.reserve(bytes)?))
+        Ok((value, self.reserve(login, bytes)?))
     }
 }
 
@@ -419,12 +474,13 @@ async fn write_logs(
     Path((org, stream)): Path<(String, String)>,
     body: Body,
 ) -> Reply {
+    let sender = login.clone();
     let parse = move |body: Vec<u8>| {
-        let (chunk, failed) = record::parse(&body, now(), login.cluster())?;
+        let (chunk, failed) = record::parse(&body, now(), sender.cluster())?;
         let bytes = chunk.bytes;
         Ok(((chunk, failed), bytes))
     };
-    let ((chunk, failed), _permit) = app.parse(body, parse).await?;
+    let ((chunk, failed), _reserved) = app.parse(&login, body, parse).await?;
     let stream = clean_name(&stream);
     let count = chunk.rows.len();
     let status = json!([{ "name": stream, "successful": count, "failed": failed }]);
@@ -441,9 +497,10 @@ async fn write_metrics(
     Path(org): Path<String>,
     body: Body,
 ) -> Result<StatusCode, Failure> {
+    let sender = login.clone();
     let parse = move |body: Vec<u8>| {
         // the log keeps the body, so that a restart finds the name of the cluster too
-        let body = match login.cluster() {
+        let body = match sender.cluster() {
             Some(cluster) => metrics::set_cluster(&body, cluster)?,
             None => body,
         };
@@ -451,7 +508,7 @@ async fn write_metrics(
         let bytes = chunk.bytes;
         Ok(((chunk, body), bytes))
     };
-    let ((chunk, body), _permit) = app.parse(body, parse).await?;
+    let ((chunk, body), _reserved) = app.parse(&login, body, parse).await?;
     let _: Kept = write(&app, &org, Data::Metrics { chunk, body }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -960,11 +1017,19 @@ mod tests {
         assert_eq!(send(logs, vec![b' '; MAX_BODY]).await.0, StatusCode::OK);
         // all of it has been given back
         assert_eq!(app.memory.available_permits(), WRITE_MEMORY >> 10);
-        let held = app.reserve(WRITE_MEMORY - (8 << 10)).unwrap();
+        let size = |bytes: usize| bytes - (8 << 10);
+        let held = app.reserve(&Login::Main, size(LOGIN_MEMORY)).unwrap();
         assert_eq!(send(logs, b"{}".to_vec()).await.0, StatusCode::OK);
         let (status, _) = send(logs, vec![b' '; 1 << 20]).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        // which does not keep another login out
+        let other = Login::Cluster("a".into());
+        let held_too = app.reserve(&other, size(WRITE_MEMORY - LOGIN_MEMORY));
+        assert!(held_too.is_ok());
+        assert!(app.reserve(&other, 1 << 20).is_err());
         drop(held);
+        drop(held_too);
+        assert_eq!(app.memory.available_permits(), WRITE_MEMORY >> 10);
         assert_eq!(send(logs, vec![b' '; 1 << 20]).await.0, StatusCode::OK);
     }
 

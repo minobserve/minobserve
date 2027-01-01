@@ -314,9 +314,9 @@ fn flatten(record: Map<String, Value>) -> Map<String, Value> {
         more: Map::new(),
         left: MAX_RECORD_FIELDS.saturating_sub(record.len()),
     };
-    let is_nested = |(_, value): &(String, Value)| value.is_object();
-    let (nested, mut own): (Vec<_>, Vec<_>) = record.into_iter().partition(is_nested);
-    own.extend(nested);
+    let mut own: Vec<_> = record.into_iter().collect();
+    // the first field with a name keeps it, which is the one that already has its final form
+    own.sort_by_key(|(name, value)| (value.is_object(), clean(name) != *name));
     let more = own.split_off(own.len().min(MAX_RECORD_FIELDS));
     flat.more.extend(more);
     flat.add("", own);
@@ -333,6 +333,13 @@ fn flatten(record: Map<String, Value>) -> Map<String, Value> {
     fields
 }
 
+/// The form that the name of a field gets.
+fn clean(name: &str) -> String {
+    let chars = name.chars();
+    let chars = chars.map(|c| if c.is_alphanumeric() { c } else { '_' });
+    chars.flat_map(char::to_lowercase).collect()
+}
+
 struct Flat {
     fields: Map<String, Value>,
     more: Map<String, Value>,
@@ -343,11 +350,7 @@ struct Flat {
 impl Flat {
     fn add(&mut self, prefix: &str, record: impl IntoIterator<Item = (String, Value)>) {
         for (name, value) in record {
-            let mut name: String = name
-                .chars()
-                .map(|c| if c.is_alphanumeric() { c } else { '_' })
-                .flat_map(char::to_lowercase)
-                .collect();
+            let mut name = clean(&name);
             if !prefix.is_empty() {
                 name = format!("{prefix}_{name}");
             }
@@ -365,9 +368,15 @@ impl Flat {
                 Value::Object(_) | Value::Array(_) => value.to_string().into(),
                 value => value,
             };
-            match is_short {
-                true => self.fields.insert(name, value),
-                false => self.more.insert(name, value),
+            let second = format!("{name}_");
+            let mut names = [name.clone(), second].into_iter();
+            match names.find(|name| is_short && !self.fields.contains_key(name)) {
+                Some(name) => self.fields.insert(name, value),
+                None if self.more.contains_key(&name) => {
+                    let number = self.more.len();
+                    self.more.insert(format!("{name} {number}"), value)
+                }
+                None => self.more.insert(name, value),
             };
         }
     }
@@ -701,6 +710,17 @@ mod tests {
         let (chunk, _) = parse(body.as_bytes(), 0, None).unwrap();
         let record: Map<String, Value> = serde_json::from_str(&chunk.rows[0].1).unwrap();
         assert_eq!(record["message"], body);
+    }
+
+    #[test]
+    fn a_nested_or_misspelt_name_does_not_replace_a_field() {
+        let fields = |json: &str| Value::Object(flatten(serde_json::from_str(json).unwrap()));
+        let nested = fields(r#"{"a":{"b":"nested"},"a_b":"own"}"#);
+        assert_eq!(nested, json!({"a_b": "own", "a_b_": "nested"}));
+        let many = fields(r#"{"A_b":1,"a_b":"own","a~b":22,"a-b":33}"#);
+        assert_eq!((&many["a_b"], &many["a_b_"]), (&json!("own"), &json!(1)));
+        let more = many[MORE].as_str().unwrap();
+        assert!(more.contains("22") && more.contains("33"));
     }
 
     #[test]
