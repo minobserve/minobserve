@@ -11,6 +11,8 @@ StateDirectory=minobserve-agent
 StateDirectoryMode=0700
 Restart=always
 RestartSec=5
+# one for each log file
+LimitNOFILE=65536
 # Root, but it can only read files and write its queue.
 CapabilityBoundingSet=CAP_DAC_READ_SEARCH
 NoNewPrivileges=true

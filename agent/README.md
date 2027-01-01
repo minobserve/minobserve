@@ -53,6 +53,9 @@ the queue.
 - New files are read from their start. So are files that log rotation has made from them, such as
   `app.log.1` or `app.log-20260102`, unless they were read before under their old name.
 - Lines longer than 256 KB become several records.
+- The files take turns, so one with much to read does not keep the others waiting.
+- Each file stays open, so the agent needs a limit of open files (`LimitNOFILE`, `ulimit -Hn`) above
+  their number. It raises the soft limit to the hard one by itself.
 
 The queue has the position in each file, in the same entry as the records before it. So a crash
 can make the agent send records again, but not skip any.
@@ -66,6 +69,10 @@ of the login page of a network, only makes the agent try again, with two excepti
   refuses, and sends the others. The refused ones go to files in the directory `refused` of
   `MINOBSERVE_DATA_DIR`, and a message on stderr has the name of the file and the reason. The same
   happens to a single record for which the server itself replies with 413.
+
+On a slow link, the agent gives a batch more time the larger it is, and sends it in smaller parts if
+that is not enough. The link has to bring 64 KB, or the largest record if that is more, to the server
+within a minute.
 
 So a record that the server will never take does not stop the records after it. The directory can have
 1/16 of `MINOBSERVE_MAX_DISK_MB`. After that, the oldest files in it are deleted, with a message.
@@ -93,6 +100,9 @@ Without systemd, syslog writes files: add `/var/log/messages` or `/var/log/syslo
 not take syslog messages from the network.
 
 ## Metrics
+
+An address of `MINOBSERVE_SCRAPE` can have a login, as in `http://user:password@host/metrics`. Neither
+the server nor the messages of the agent get it.
 
 Each target's metrics get the label `instance`. If they have that label already, theirs becomes
 `exported_instance`. The metric `up` is 0 if a target did not reply.

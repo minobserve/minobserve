@@ -209,6 +209,22 @@ mod tests {
     }
 
     #[test]
+    fn the_documented_lists_are_valid() {
+        let server = include_str!("../README.md");
+        let list = server
+            .split("```\n")
+            .find(|part| part.starts_with("berlin-3:"));
+        let cloudflare = include_str!("../../deploy/cloudflare/README.md");
+        let after = cloudflare.split_once("MINOBSERVE_CLUSTERS=\"").unwrap().1;
+        for list in [list.unwrap(), after.split('"').next().unwrap()] {
+            let clusters = Clusters::from_text(list, "admin").unwrap();
+            assert!(
+                clusters.password("berlin-3").is_some() && clusters.password("paris-1").is_some()
+            );
+        }
+    }
+
+    #[test]
     fn mistakes_do_not_show_the_password() {
         for text in [
             "a:pw-secret-123\na:pw-secret-123",

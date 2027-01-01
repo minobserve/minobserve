@@ -2,7 +2,7 @@
 //! the buffer, so if the disk is full, the same lines are read again later.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs::{self, File, Metadata},
     io,
     os::unix::fs::{FileExt, MetadataExt},
@@ -22,6 +22,8 @@ const MAX_BATCH: usize = 1 << 20;
 const MAX_READ: usize = 256 << 10;
 /// The bytes before a position that are compared, to notice that a file was written anew.
 const TAIL: usize = 256;
+/// How often to look for new files while there is much to read.
+const LOOK_INTERVAL: Duration = Duration::from_secs(5);
 /// A program may go on writing to a renamed file for some time.
 const GRACE: Duration = Duration::from_secs(60);
 /// Shorter files that start alike may be different ones.
@@ -184,6 +186,8 @@ pub struct Collector {
     patterns: Vec<String>,
     labels: Labels,
     logs: HashMap<Id, Log>,
+    /// Whose turn it is. Each file goes to the end after its turn.
+    turns: VecDeque<Id>,
     /// What was known when the agent started, until the first look at the files.
     known: Option<Vec<Position>>,
     failed: HashSet<PathBuf>,
@@ -195,6 +199,7 @@ impl Collector {
             patterns,
             labels,
             logs: HashMap::new(),
+            turns: VecDeque::new(),
             known: Some(known),
             failed: HashSet::new(),
         }
@@ -264,7 +269,9 @@ impl Collector {
             match Log::open(path.clone(), &known, &self.labels) {
                 Ok(log) => {
                     self.failed.remove(&path);
-                    self.logs.insert((log.position.dev, log.position.ino), log);
+                    let id = (log.position.dev, log.position.ino);
+                    self.logs.insert(id, log);
+                    self.turns.push_back(id);
                 }
                 Err(error) => {
                     if self.failed.insert(path.clone()) {
@@ -276,26 +283,41 @@ impl Collector {
         buffer.retain(|p| self.logs.contains_key(&(p.dev, p.ino)));
     }
 
-    /// Brings all that is new into the buffer.
+    /// Brings all that is new into the buffer. However much one file has, the others get their
+    /// turn, and new files are found.
     pub fn collect(&mut self, buffer: &Buffer) -> io::Result<()> {
         self.look(buffer);
+        let mut looked = Instant::now();
         let mut bytes = vec![];
         loop {
+            if looked.elapsed() > LOOK_INTERVAL {
+                self.look(buffer);
+                looked = Instant::now();
+            }
             let (mut out, mut parts) = (vec![], vec![]);
-            let mut finished = vec![];
-            for (id, log) in &mut self.logs {
+            // no file twice, since its position moves on only after the batch
+            for _ in 0..self.turns.len() {
+                let Some(id) = self.turns.pop_front() else {
+                    break;
+                };
+                let Some(log) = self.logs.get_mut(&id) else {
+                    continue;
+                };
                 match log.read(&mut bytes, &mut out) {
-                    Ok(Some(part)) => parts.push((*id, part)),
-                    Ok(None) if log.is_gone() => finished.push(*id),
+                    Ok(Some(part)) => parts.push((id, part)),
+                    Ok(None) if log.is_gone() => {
+                        self.logs.remove(&id);
+                        continue;
+                    }
                     Ok(None) => {}
                     Err(error) => eprintln!("{}: {error}", log.position.path.display()),
                 }
+                self.turns.push_back(id);
                 if out.len() >= MAX_BATCH {
                     break;
                 }
             }
             if parts.is_empty() {
-                self.logs.retain(|id, _| !finished.contains(id));
                 return Ok(());
             }
             let positions = parts.iter().map(|(_, part)| part.position.clone());
@@ -407,6 +429,62 @@ mod tests {
 
     fn lines(range: std::ops::Range<usize>) -> Vec<String> {
         range.map(line).collect()
+    }
+
+    #[test]
+    fn a_large_file_does_not_keep_others_waiting() {
+        let mut test = Test::new();
+        for n in 0..6 {
+            test.write(&format!("large{n}.log"), 0..100_000);
+        }
+        for n in 0..10 {
+            test.write(&format!("small{n}.log"), n..n + 1);
+        }
+        test.collector.collect(&test.buffer).unwrap();
+        let (mut seen, mut batches, mut count) = (HashSet::new(), 0, 0);
+        while seen.len() < 16 {
+            let item = test.buffer.next().unwrap();
+            let receipt = item.deliver(|payload| {
+                let (header, body) = Header::parse(payload).unwrap();
+                seen.extend(header.positions.into_iter().map(|p| p.path));
+                count += messages(body).len();
+                true
+            });
+            test.buffer.confirm(receipt.unwrap());
+            batches += 1;
+        }
+        // one turn of each large file at most, though each has more than ten
+        assert!(batches <= 6, "{batches}");
+        assert_eq!(count + test.sent().len(), 600_010);
+    }
+
+    #[test]
+    fn finds_new_files_while_others_grow() {
+        let mut test = Test::new();
+        test.write("busy.log", 0..10);
+        let path = test.path("busy.log");
+        let (new, dir) = (test.path("new.log"), test.path("new.tmp"));
+        let writer = std::thread::spawn(move || {
+            let start = Instant::now();
+            let mut file = File::options().append(true).open(path).unwrap();
+            let some = line(0).repeat(200);
+            while start.elapsed() < LOOK_INTERVAL + Duration::from_secs(2) {
+                file.write_all(some.as_bytes()).unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+                if start.elapsed() > Duration::from_secs(1) && !new.exists() {
+                    fs::write(&dir, "new\n").unwrap();
+                    fs::rename(&dir, &new).unwrap();
+                }
+            }
+        });
+        // in one call, since the busy file never ends
+        let start = Instant::now();
+        while !writer.is_finished() {
+            test.collector.collect(&test.buffer).unwrap();
+        }
+        writer.join().unwrap();
+        assert!(start.elapsed() > LOOK_INTERVAL);
+        assert!(test.sent().contains(&"new\n".to_string()));
     }
 
     #[test]
