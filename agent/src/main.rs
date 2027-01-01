@@ -3,6 +3,7 @@
 
 mod buffer;
 mod config;
+mod delivery;
 mod files;
 mod http;
 mod journal;
@@ -20,6 +21,7 @@ use std::{
 
 use buffer::{Buffer, Header, Kind};
 use config::Config;
+use delivery::{Delivery, Refused};
 use files::Collector;
 use http::Client;
 use metrics::Requests;
@@ -132,15 +134,15 @@ fn collect_metrics(config: &Config, buffer: &Buffer, client: &Client) {
     }
 }
 
-/// Sends one batch after the other. Each is sent until the server has it.
-fn send(buffer: &Buffer, client: &Client) {
+/// Sends one batch after the other. Each is sent until the server has it, or has refused it.
+fn send(buffer: &Buffer, delivery: &Delivery) {
     let mut reporter = Reporter::default();
     let mut retry = MIN_RETRY;
     loop {
         let result = buffer.next().map_err(|e| e.to_string()).and_then(|item| {
             let mut result = Ok(());
             let receipt = item.deliver(|payload| {
-                result = client.send(payload);
+                result = delivery.send(payload);
                 result.is_ok()
             });
             receipt
@@ -182,6 +184,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .map_err(|e| format!("Another agent uses this directory: {e}"))?;
     let buffer = Buffer::open(config.data_dir.join("queue"), config.max_disk)?;
     let client = Client::new(&config)?;
+    let refused = Refused::new(config.data_dir.join("refused"), config.max_disk / 16);
+    let delivery = Delivery::new(&client, &refused);
     println!("Sending to {}", config.url);
     // a panic must not leave the agent half alive
     panic::set_hook(Box::new(|info| {
@@ -189,7 +193,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         process::abort();
     }));
     thread::scope(|scope| {
-        scope.spawn(|| send(&buffer, &client));
+        scope.spawn(|| send(&buffer, &delivery));
         if !config.logs.is_empty() {
             scope.spawn(|| collect_logs(&config, &buffer));
         }

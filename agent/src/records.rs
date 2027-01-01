@@ -12,6 +12,9 @@ pub fn now() -> i64 {
     now.map_or(0, |now| now.as_micros() as i64)
 }
 
+/// The records of one call, before compression. The server takes 32 MB.
+const MAX_OUT: usize = 4 << 20;
+
 /// Whether a container runtime wrote the file, and what its records have in common.
 pub fn file_labels(path: &Path, labels: &Labels) -> (bool, Labels) {
     let mut labels = labels.clone();
@@ -86,7 +89,8 @@ struct Pieces {
 }
 
 /// Appends the records of the complete lines to `out`, and returns how many bytes of the file they
-/// cover. With `is_final`, nothing is left for the next call.
+/// cover. With `is_final`, the last line need not be complete. Short lines with long labels can
+/// need several calls.
 pub fn append(
     out: &mut Vec<u8>,
     bytes: &[u8],
@@ -103,10 +107,14 @@ pub fn append(
         end = bytes.len();
     }
     let read_at = now();
+    let max_length = out.len() + MAX_OUT;
     let mut pieces = Pieces::default();
     // where the first line starts that is not complete, and what `out` had before it
     let mut open: Option<(usize, usize)> = None;
     for line in &lines {
+        if open.is_none() && out.len() > max_length {
+            return line.start;
+        }
         let text = &bytes[line.start..line.end];
         let text = text.strip_suffix(b"\r").unwrap_or(text);
         let split = is_container.then(|| split_container(text)).flatten();
@@ -201,6 +209,30 @@ mod tests {
             (&"two".into(), &"stdout".into())
         );
         assert_eq!(read(text, true, true).0.len(), 3);
+    }
+
+    #[test]
+    fn long_labels_cannot_make_a_large_batch() {
+        let labels = Labels::from([("site".into(), "x".repeat(250))]);
+        for (line, is_container) in [("a\n", false), ("2026-01-02T03:04:05Z stdout F a\n", true)] {
+            let text = line.repeat(50_000);
+            let (mut at, mut calls, mut count) = (0, 0, 0);
+            while at < text.len() {
+                let mut out = vec![];
+                at += append(
+                    &mut out,
+                    &text.as_bytes()[at..],
+                    true,
+                    is_container,
+                    &labels,
+                );
+                assert!(out.len() < MAX_OUT + 1000);
+                count += out.iter().filter(|byte| **byte == b'\n').count();
+                calls += 1;
+            }
+            assert_eq!((at, count), (text.len(), 50_000));
+            assert!(calls > 1);
+        }
     }
 
     #[test]

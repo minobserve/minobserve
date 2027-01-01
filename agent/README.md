@@ -53,7 +53,19 @@ The queue has the position in each file, in the same entry as the records before
 can make the agent send records again, but not skip any.
 
 A record leaves the queue once the server has said that it is saved. Each other reply, such as that
-of the login page of a network, only makes the agent try again.
+of the login page of a network, only makes the agent try again, with two exceptions:
+
+- After status 413, the agent sends the batch in smaller parts. If a proxy refuses even a single record,
+  the agent keeps it and all after it, and says so. The proxy then needs a higher limit: up to 32 MB.
+- After status 400 with the JSON body of the server, it looks for the records that the server
+  refuses, and sends the others. The refused ones go to files in the directory `refused` of
+  `MINOBSERVE_DATA_DIR`, and a message on stderr has the name of the file and the reason. The same
+  happens to a single record for which the server itself replies with 413.
+
+So a record that the server will never take does not stop the records after it. The directory can have
+1/16 of `MINOBSERVE_MAX_DISK_MB`. After that, the oldest files in it are deleted, with a message.
+Files that end with `.json` have one record per line, and those with `.snappy` are remote write
+requests, so `curl --data-binary` can send both again.
 
 ## Journal and syslog
 

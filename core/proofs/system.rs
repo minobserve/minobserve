@@ -11,7 +11,7 @@
 //! Assumptions beyond those of src/disk.rs: a commit of a table is durable and atomic. Requests
 //! and replies can be lost, delayed, repeated and reordered, but nobody forges a success reply.
 //! A log file keeps its lines until the agent has read them. The server deletes no records by
-//! age or for space.
+//! age or for space. It takes each record: those that it refuses for good leave this model.
 
 use vstd::prelude::*;
 
