@@ -46,6 +46,19 @@ def certificate(file, subject, ca, names="DNS:localhost"):
             "-extfile", f"{file}.ext", "-out", f"{file}.pem")
 
 
+def documented():
+    """The commands of server/README.md that revoke a certificate."""
+    with open(f"{root}/server/README.md") as file:
+        commands = file.read().split("### A lost device")[1].split("```sh\n")[1].split("```")[0]
+    setup, commands = commands.split("revoke -revoke")
+    revoke, renew = commands.splitlines()
+    return setup, "revoke -revoke" + revoke, renew
+
+
+def run(*commands):
+    subprocess.run(["bash", "-e", "-c", "\n".join(commands)], check=True, cwd=certs, stderr=subprocess.DEVNULL)
+
+
 def start(name, more):
     log = open(f"{work}/{name}.log", "w")
     process = subprocess.Popen([os.environ["BIN"] + f"/minobserve-{name.split('-')[0]}"], env=env | more,
@@ -134,6 +147,8 @@ try:
         for part in ("pem", "key"):
             with open(f"{certs}/server.{part}") as file:
                 out.write(file.read())
+    setup, revoke, renew = documented()
+    run(setup, renew)
     # the programs in the containers have other users
     for file in os.listdir(certs):
         os.chmod(f"{certs}/{file}", 0o644)
@@ -146,7 +161,9 @@ try:
         text = file.read()
     # both run at the same time in the network of this machine
     port = {"nginx": ("listen 443", f"listen {GATEWAY}"), "haproxy": ("bind :443", f"bind :{GATEWAY}")}[kind]
-    assert port[0] in text
+    crl = {"nginx": ("# ssl_crl", "ssl_crl"), "haproxy": ("verify required", "verify required crl-file /certs/crl.pem")}[kind]
+    assert port[0] in text and text.count(crl[0]) == 1 and "/certs/crl.pem" in text
+    text = text.replace(*crl)
     os.mkdir(f"{work}/config")
     with open(f"{work}/config/{os.path.basename(config).replace('nginx.conf', 'default.conf')}", "w") as file:
         file.write(text.replace(*port))
@@ -210,6 +227,16 @@ try:
     reply = json.loads(call("api/default/prometheus/api/v1/query?query=up")[1])
     names = {result["metric"]["cluster"] for result in reply["data"]["result"]}
     assert names and names <= {"berlin-3", "paris"}, names
+
+    # a lost device
+    functions = [line for line in setup.splitlines() if line.startswith("revoke()")]
+    run(*functions, revoke, renew)
+    os.chmod(f"{certs}/crl.pem", 0o644)
+    signal = {"nginx": "HUP", "haproxy": "USR2"}[kind]
+    subprocess.run(["docker", "kill", "-s", signal, container], check=True, stdout=subprocess.DEVNULL)
+    wait_for("the revocation", lambda: with_cert("berlin-3") in ("000", "400"))
+    assert with_cert("paris") == "200"
+    print("a revoked certificate is refused", flush=True)
     total = len(found())
     print(f"{lines} lines written, 0 lost, {total - lines} more than once")
     print("OK")
