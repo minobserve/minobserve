@@ -19,6 +19,9 @@ use crate::{
 /// two of them, and keeps a server that refuses all of them from getting many requests.
 const MAX_SEARCHES: usize = 64;
 
+/// The name of a file that is not complete yet.
+const NEW: &str = "new";
+
 /// A directory with what the server has refused.
 pub struct Refused {
     dir: PathBuf,
@@ -58,12 +61,20 @@ impl Refused {
     }
 
     fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        let new = self.dir.join("new");
+        let new = self.dir.join(NEW);
         let mut file = File::create(&new)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&new, self.dir.join(name))?;
         (self.sync_dir)(&self.dir)
+    }
+
+    /// Deletes what is left of a write that did not finish, which would take the place of others.
+    fn clean(&self) -> io::Result<()> {
+        match fs::remove_file(self.dir.join(NEW)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
     }
 
     /// Returns once the body is safe on the disk. The same body again changes nothing.
@@ -81,6 +92,7 @@ impl Refused {
         if path.exists() {
             return (self.sync_dir)(&self.dir);
         }
+        self.clean()?;
         let mut files = self.files()?;
         let mut size: u64 = files.iter().map(|(_, size, _)| size).sum();
         while size + bytes.len() as u64 > self.max_size && !files.is_empty() {
@@ -89,6 +101,7 @@ impl Refused {
             size -= freed;
         }
         while let Err(error) = self.write(&name, &bytes) {
+            self.clean()?;
             // the queue gets smaller only after this, so a full disk must not stop it
             if error.kind() != io::ErrorKind::StorageFull || files.is_empty() {
                 return Err(error);
@@ -474,6 +487,13 @@ mod tests {
             .iter()
             .for_each(|text| keep(&text.repeat(40)));
         assert_eq!(texts(&refused.dir), texts_of(&["b", "c"]));
+        // what a crash has left does not count
+        fs::write(refused.dir.join(NEW), "x".repeat(90)).unwrap();
+        keep(&"c".repeat(20));
+        assert_eq!(
+            texts(&refused.dir),
+            ["b".repeat(40), "c".repeat(20), "c".repeat(40)]
+        );
         keep(&"d".repeat(1000));
         assert_eq!(texts(&refused.dir), ["d".repeat(1000)]);
     }
