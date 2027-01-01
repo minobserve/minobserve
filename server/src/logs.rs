@@ -32,10 +32,12 @@ use crate::{
     engine::now,
     files::{BATCH_ROWS, Files},
     index::{self, Words},
-    record::{Chunk, Fields, Kind, OVERFLOW, Reader, TEXT_FIELDS, TIME, Used, clean_field},
+    record::{
+        Chunk, Fields, Kind, OVERFLOW, Reader, TEXT_FIELDS, TIME, Used, clean_field, to_batch,
+    },
     summary::Summary,
     table::{Change, Info, Segment, Segments, Table, merged_info},
-    words::each_word,
+    words::{self, each_word},
 };
 
 /// The fields after these many have no column of their own.
@@ -46,6 +48,10 @@ const NAMES: &str = "edge.names";
 /// Reading all rows of a smaller segment takes less time than opening an index.
 const MIN_INDEXED: u64 = 1 << 20;
 const BATCH_BYTES: usize = 8 << 20;
+/// Fewer values in all columns become one batch, which saves reading the records twice.
+const MAX_VALUES: usize = if cfg!(test) { 1 << 16 } else { 2 << 20 };
+/// A record can have a text of many megabytes.
+const TEXT_PART: usize = 256 << 10;
 
 pub type Chunks = Arc<Vec<Arc<Chunk>>>;
 
@@ -150,6 +156,32 @@ fn split<T>(rows: &[T], size: impl Fn(&T) -> usize) -> Vec<Range<usize>> {
         }
     }
     parts
+}
+
+/// The names of the columns, and the records with these.
+type Columns = (Vec<String>, Box<dyn Iterator<Item = RecordBatch> + Send>);
+
+fn to_slices(chunks: &Chunks, rows: &[Place], fields: &Fields) -> Columns {
+    let rows = rows.iter().map(|place| (place.0, json_of(chunks, place)));
+    let batch = to_batch(rows, fields, None);
+    let names = batch.schema_ref().fields().iter();
+    let names = names.map(|field| field.name().clone()).collect();
+    let starts = (0..batch.num_rows()).step_by(BATCH_ROWS);
+    let slices =
+        starts.map(move |start| batch.slice(start, BATCH_ROWS.min(batch.num_rows() - start)));
+    (names, Box::new(slices))
+}
+
+/// An empty record takes a place in each column, so this makes only one batch at a time.
+fn to_batches(chunks: Chunks, rows: Vec<Place>, fields: &Fields) -> Columns {
+    let used = Used::by(rows.iter().map(|place| json_of(&chunks, place)), fields);
+    let names = used.names().into_iter().map(String::from).collect();
+    let parts = split(&rows, |place| json_of(&chunks, place).len()).into_iter();
+    let batches = parts.map(move |part| {
+        let rows = rows[part].iter();
+        used.to_batch(rows.map(|place| (place.0, json_of(&chunks, place))))
+    });
+    (names, Box::new(batches))
 }
 
 fn base_schema() -> Result<Schema> {
@@ -368,15 +400,14 @@ impl Logs {
             saved: Some(now()),
             ..Info::default()
         };
-        let used = Used::by(rows.iter().map(|place| json_of(chunks, place)), fields);
-        let schema = schema.project(&used.names())?;
         let summary = Arc::new(Mutex::new(Summary::new(info.start, info.end)));
         let (adding, chunks) = (summary.clone(), chunks.clone());
-        // an empty record takes a place in each column, so they are made one batch at a time
-        let batches = split(&rows, |place| json_of(&chunks, place).len());
-        let batches = batches.into_iter().map(move |part| {
-            let part = rows[part].iter();
-            let batch = used.to_batch(part.map(|place| (place.0, json_of(&chunks, place))));
+        let (names, batches) = match rows.len() * fields.len() <= MAX_VALUES {
+            true => to_slices(&chunks, &rows, fields),
+            false => to_batches(chunks, rows, fields),
+        };
+        let schema = schema.project(&names)?;
+        let batches = batches.map(move |batch| {
             adding.lock().unwrap().add(&batch);
             Ok(batch)
         });
@@ -407,9 +438,11 @@ impl Logs {
             let reader = Reader::new(&batch);
             for row in 0..batch.num_rows() {
                 for text in reader.texts(row) {
-                    each_word(&text, |word| parts.add(first + row as u32, word));
+                    for part in words::split(&text, TEXT_PART) {
+                        each_word(part, |word| parts.add(first + row as u32, word));
+                        parts.save_full().await?;
+                    }
                 }
-                parts.save_full().await?;
             }
             first += batch.num_rows() as u32;
         }
