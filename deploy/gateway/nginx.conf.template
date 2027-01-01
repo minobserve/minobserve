@@ -12,6 +12,8 @@ server {
 
     ssl_client_certificate /certs/clusters-ca.pem;
     ssl_verify_client on;
+    # refuses lost devices, see server/README.md
+    # ssl_crl /certs/crl.pem;
 
     client_max_body_size 32m;
 

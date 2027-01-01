@@ -4,7 +4,13 @@ Please report a vulnerability in private: on GitHub, choose **Security**, then
 [**Report a vulnerability**](https://github.com/minobserve/minobserve/security/advisories/new). Do not
 open a public issue for it. Say which version or commit you use, and how to repeat what you have seen.
 
-Only the latest release and `main` get fixes.
+You get a reply within 7 days, and after that news at least every 14 days until there is a fix. Please
+keep it private until then, or for 90 days at most. We name you in the advisory if you like.
+
+Only the latest release and `main` get fixes. Each fix is announced as a
+[security advisory](https://github.com/minobserve/minobserve/security/advisories), with the versions that
+have the problem, and is in the [changelog](CHANGELOG.md) and the notes of the release. To get a message,
+choose **Watch**, **Custom**, **Security alerts** and **Releases** on GitHub.
 
 ## What the programs protect against
 

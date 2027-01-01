@@ -37,6 +37,11 @@ clock cannot make others lose their records. Since a segment can have records of
 can stay for longer than `MINOBSERVE_MAX_AGE_DAYS`: up to this many days after the server got them, or
 got others that were merged with them.
 
+Nothing else removes records. There is no way to delete a single one, such as a password that got into
+the logs. So change such a password at once. To get rid of the record itself before its time, set
+`MINOBSERVE_MAX_AGE_DAYS` to fewer days until the server has deleted it, which also deletes all others
+of that age, and those on S3. Whoever can read copies of the data directory still has it.
+
 At the disk limit, the oldest records go first, whoever they are from. A cluster that writes very much
 then leaves less room for the others. `MINOBSERVE_CLUSTER_MB_PER_DAY` limits each cluster, counted before
 compression. Beyond the limit it gets status 429, and its agents keep the records and send them later.
@@ -140,8 +145,38 @@ the certificate. For other gateways:
 
 - It has to replace both headers if the client has sent them, not add its own.
 - It has to accept bodies of 32 MB.
+- It should have a way to refuse a certificate before its end, as below.
 - The UI needs another host name or port without client certificates, where the gateway does not
   set these headers.
+
+### A lost device
+
+If a device used a login, delete its line from `MINOBSERVE_CLUSTERS_FILE`. That counts at once.
+`MINOBSERVE_CLUSTERS` needs a restart.
+
+A certificate works until it ends, so short ones that a program renews are the easiest way. To refuse one
+earlier, the gateway needs a revocation list (CRL) of the authority. One who has the authority as the
+files `clusters-ca.pem` and `clusters-ca.key` can make it with OpenSSL:
+
+```sh
+cat >crl.cnf <<'END'
+[ca]
+default_ca = clusters
+[clusters]
+database = revoked.txt
+crlnumber = crl-number
+default_md = sha256
+END
+touch revoked.txt && echo 01 >crl-number
+revoke() { openssl ca -config crl.cnf -cert clusters-ca.pem -keyfile clusters-ca.key "$@"; }
+revoke -revoke berlin-3.pem                    # the certificate of the lost device
+revoke -gencrl -crldays 365 -out crl.pem       # again after each change
+```
+
+Put `crl.pem` beside the other files of the gateway, activate the line for it in the example, and
+reload the gateway after each change. **After `-crldays`, the gateway refuses all clusters** until it
+has a new list, so renew it in time. Their agents keep the records until then, as far as their disk has
+space. Keep a copy of each certificate that you give away, since `-revoke` needs it.
 
 ## S3
 
