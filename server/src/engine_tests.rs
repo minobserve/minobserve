@@ -377,3 +377,21 @@ fn a_full_disk_does_not_lower_the_limit() {
     assert_eq!(default_max_disk(dir.path(), 0).unwrap(), 800);
     assert!(default_max_disk(dir.path(), 10_000).unwrap() >= 8000);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_hangs_up_leaves_no_memory_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path());
+    config.sync_delay = Duration::from_millis(300);
+    let engine = Engine::open(config).await.unwrap();
+    let records = json!([{"_timestamp": T0, "message": "x".repeat(10_000)}]);
+    write(&engine, records.clone()).await;
+    let settled = async || {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        engine.memory.load(Ordering::Relaxed)
+    };
+    let one = settled().await;
+    let hung_up = tokio::time::timeout(Duration::from_millis(100), write(&engine, records));
+    assert!(hung_up.await.is_err());
+    assert_eq!(settled().await, 2 * one);
+}

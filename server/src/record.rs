@@ -15,7 +15,12 @@
 
 //! Turns the JSON of a client into flat records, and those into columns.
 
-use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
+    fmt,
+    sync::Arc,
+};
 
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
@@ -23,13 +28,26 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema};
 use chrono::DateTime;
-use serde_json::{Map, Value};
+use serde::{
+    Deserialize, Deserializer,
+    de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
+};
+use serde_json::{Map, Value, value::RawValue};
 
 use crate::clusters;
 
 pub const TIME: &str = "_timestamp";
 /// A JSON object with the fields that have no column, or whose value does not fit into it.
 pub const OVERFLOW: &str = "_overflow";
+/// What is left of a record that has too many fields, or fields with too long names.
+const MORE: &str = "more_fields";
+const MAX_RECORD_FIELDS: usize = 1000;
+/// A nested field has the names of all fields around it too, which could need much memory.
+const MAX_NAME: usize = 256;
+/// A small value can need a hundred times as much memory as its JSON.
+const MAX_VALUES: usize = 10_000;
+/// What the records of one request can need in the memory.
+pub const MAX_CHUNK: usize = 64 << 20;
 /// The fields that a word search looks at.
 pub const TEXT_FIELDS: [&str; 9] = [
     "log", "message", "msg", "content", "data", "body", "json", "error", "event",
@@ -81,67 +99,193 @@ pub struct Chunk {
     pub bytes: usize,
 }
 
-impl Chunk {
-    fn push(&mut self, time: i64, record: &Map<String, Value>) {
-        for (name, value) in record {
-            if !self.fields.iter().any(|(known, _)| known == name) {
-                self.fields.push((name.clone(), Kind::of(value)));
-            }
-        }
-        let json = serde_json::to_string(record).unwrap_or_default();
-        self.bytes += json.len() + size_of::<(i64, Box<str>)>();
-        self.rows.push((time, json.into()));
-    }
+/// Why a request can never be accepted as it is.
+#[derive(Debug)]
+pub enum Refused {
+    Invalid(String),
+    /// The same records in several requests are fine.
+    TooLarge,
+}
 
+impl Chunk {
     /// One line per record, as the log keeps them.
     pub fn encode(&self) -> Vec<u8> {
-        let lines = self
-            .rows
-            .iter()
-            .map(|(time, json)| format!("{time} {json}"));
-        lines.collect::<Vec<_>>().join("\n").into_bytes()
+        let mut bytes = Vec::with_capacity(self.bytes);
+        for (time, json) in &self.rows {
+            bytes.extend_from_slice(time.to_string().as_bytes());
+            bytes.push(b' ');
+            bytes.extend_from_slice(json.as_bytes());
+            bytes.push(b'\n');
+        }
+        bytes.pop();
+        bytes
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let mut chunk = Self::default();
+        let mut builder = ChunkBuilder::default();
         for line in std::str::from_utf8(bytes).ok()?.lines() {
             let (time, json) = line.split_once(' ')?;
-            chunk.push(time.parse().ok()?, &serde_json::from_str(json).ok()?);
+            builder.push(time.parse().ok()?, &serde_json::from_str(json).ok()?);
         }
-        Some(chunk)
+        Some(builder.chunk)
     }
+}
+
+#[derive(Default)]
+struct ChunkBuilder {
+    chunk: Chunk,
+    names: HashSet<String>,
+}
+
+impl ChunkBuilder {
+    fn push(&mut self, time: i64, record: &Map<String, Value>) {
+        let chunk = &mut self.chunk;
+        for (name, value) in record {
+            if !self.names.contains(name) {
+                self.names.insert(name.clone());
+                chunk.bytes += name.len() + size_of::<(String, Kind)>();
+                chunk.fields.push((name.clone(), Kind::of(value)));
+            }
+        }
+        let json = serde_json::to_string(record).unwrap_or_default();
+        chunk.bytes += json.len() + size_of::<(i64, Box<str>)>();
+        chunk.rows.push((time, json.into()));
+    }
+}
+
+/// Hands the values of an array on one by one, since all of them together can need much memory.
+struct Each<F>(F);
+
+impl<'de, F: FnMut(&'de RawValue) -> Result<(), Refused>> Visitor<'de> for Each<F> {
+    type Value = Result<(), Refused>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("an array")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while let Some(value) = seq.next_element()? {
+            if let Err(refused) = self.0(value) {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                return Ok(Err(refused));
+            }
+        }
+        Ok(Ok(()))
+    }
+}
+
+/// The fields of an object, or nothing if there are too many.
+struct Entries<'a>(Option<Vec<(String, &'a RawValue)>>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for Entries<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(EntriesVisitor)
+    }
+}
+
+struct EntriesVisitor;
+
+impl<'de> Visitor<'de> for EntriesVisitor {
+    type Value = Entries<'de>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("an object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut entries = vec![];
+        while let Some(entry) = map.next_entry()? {
+            entries.push(entry);
+            if entries.len() > MAX_RECORD_FIELDS {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                return Ok(Entries(None));
+            }
+        }
+        Ok(Entries(Some(entries)))
+    }
+}
+
+/// At least as many as the values in the JSON.
+fn count_values(json: &str) -> usize {
+    let (mut count, mut is_text, mut is_escaped) = (1, false, false);
+    for byte in json.bytes() {
+        match byte {
+            _ if is_escaped => is_escaped = false,
+            b'\\' => is_escaped = true,
+            b'"' => is_text = !is_text,
+            b',' | b'[' | b'{' if !is_text => count += 1,
+            _ => {}
+        }
+    }
+    count
+}
+
+/// Reads a record, or nothing if it is no object. What has too many values stays JSON text.
+fn read(json: &str) -> Option<Map<String, Value>> {
+    if !json.starts_with('{') {
+        return None;
+    }
+    if count_values(json) <= MAX_VALUES
+        && let Ok(record) = serde_json::from_str(json)
+    {
+        return Some(record);
+    }
+    let entries = serde_json::from_str(json).unwrap_or(Entries(None));
+    let Some(entries) = entries.0 else {
+        return Some(Map::from_iter([("message".to_string(), json.into())]));
+    };
+    let mut left = MAX_VALUES;
+    let entries = entries.into_iter().map(|(name, value)| {
+        let (json, count) = (value.get(), count_values(value.get()));
+        // a single value needs no more memory than its text, and can be a label or the time
+        let count = if count == 1 { 0 } else { count };
+        if count <= left
+            && let Ok(value) = serde_json::from_str(json)
+        {
+            left -= count;
+            return (name, value);
+        }
+        (name, json.into())
+    });
+    Some(entries.collect())
 }
 
 /// Reads an array of records, one record, or one record per line. Returns how many of them were
 /// no JSON objects. The records are marked as those of `cluster`, if there is one.
-pub fn parse(body: &[u8], now: i64, cluster: Option<&str>) -> Result<(Chunk, usize), String> {
-    let mut chunk = Chunk::default();
+pub fn parse(body: &[u8], now: i64, cluster: Option<&str>) -> Result<(Chunk, usize), Refused> {
+    let mut builder = ChunkBuilder::default();
     let mut failed = 0;
-    for value in serde_json::Deserializer::from_slice(body).into_iter::<Value>() {
-        let value = value.map_err(|e| format!("The body is not valid JSON: {e}"))?;
-        let values = match value {
-            Value::Array(values) => values,
-            value => vec![value],
+    let mut add = |json: &RawValue| {
+        let Some(record) = read(json.get()) else {
+            failed += 1;
+            return Ok(());
         };
-        for value in values {
-            let Value::Object(record) = value else {
-                failed += 1;
-                continue;
-            };
-            let time = [TIME, "@timestamp", "timestamp"]
-                .iter()
-                .find_map(|name| time(record.get(*name)?));
-            let mut flat = Map::new();
-            flatten("", record, &mut flat);
-            flat.remove(TIME);
-            // after the names have their final form, so that no other spelling remains
-            if let Some(cluster) = cluster {
-                clusters::set_field(&mut flat, cluster);
-            }
-            chunk.push(time.unwrap_or(now), &flat);
+        let time = [TIME, "@timestamp", "timestamp"]
+            .iter()
+            .find_map(|name| time(record.get(*name)?));
+        let mut flat = flatten(record);
+        flat.remove(TIME);
+        // after the names have their final form, so that no other spelling remains
+        if let Some(cluster) = cluster {
+            clusters::set_field(&mut flat, cluster);
+        }
+        builder.push(time.unwrap_or(now), &flat);
+        match builder.chunk.bytes > MAX_CHUNK {
+            true => Err(Refused::TooLarge),
+            false => Ok(()),
+        }
+    };
+    let invalid = |e| Refused::Invalid(format!("The body is not valid JSON: {e}"));
+    for value in serde_json::Deserializer::from_slice(body).into_iter::<&RawValue>() {
+        let value = value.map_err(invalid)?;
+        match value.get().starts_with('[') {
+            true => serde_json::Deserializer::from_str(value.get())
+                .deserialize_seq(Each(&mut add))
+                .map_err(invalid)??,
+            false => add(value)?,
         }
     }
-    Ok((chunk, failed))
+    Ok((builder.chunk, failed))
 }
 
 /// Microseconds since 1970, of a number in any usual unit or of an RFC 3339 text.
@@ -164,28 +308,78 @@ fn time(value: &Value) -> Option<i64> {
     })
 }
 
-fn flatten(prefix: &str, record: Map<String, Value>, flat: &mut Map<String, Value>) {
-    for (name, value) in record {
-        let mut name: String = name
-            .chars()
-            .map(|c| if c.is_alphanumeric() { c } else { '_' })
-            .flat_map(char::to_lowercase)
-            .collect();
-        if !prefix.is_empty() {
-            name = format!("{prefix}_{name}");
-        }
-        if name == OVERFLOW || name.is_empty() {
+/// Gives each nested value a field of its own, within limits. Beyond them, objects stay JSON text,
+/// and other values are together in the field [`MORE`].
+fn flatten(record: Map<String, Value>) -> Map<String, Value> {
+    let mut flat = Flat {
+        fields: Map::new(),
+        more: Map::new(),
+        left: MAX_RECORD_FIELDS.saturating_sub(record.len()),
+    };
+    let mut own: Vec<_> = record.into_iter().collect();
+    // the first field with a name keeps it, which is the one that already has its final form
+    own.sort_by_key(|(name, value)| (value.is_object(), clean(name) != *name));
+    let more = own.split_off(own.len().min(MAX_RECORD_FIELDS));
+    flat.more.extend(more);
+    flat.add("", own);
+    let Flat {
+        mut fields, more, ..
+    } = flat;
+    if !more.is_empty() {
+        let mut name = MORE.to_string();
+        while fields.contains_key(&name) {
             name.push('_');
         }
-        match value {
-            Value::Null => {}
-            Value::Object(nested) => flatten(&name, nested, flat),
-            Value::Array(_) => {
-                flat.insert(name, Value::String(value.to_string()));
+        fields.insert(name, Value::Object(more).to_string().into());
+    }
+    fields
+}
+
+/// The form that the name of a field gets.
+fn clean(name: &str) -> String {
+    let chars = name.chars();
+    let chars = chars.map(|c| if c.is_alphanumeric() { c } else { '_' });
+    chars.flat_map(char::to_lowercase).collect()
+}
+
+struct Flat {
+    fields: Map<String, Value>,
+    more: Map<String, Value>,
+    /// How many fields nested values can still add.
+    left: usize,
+}
+
+impl Flat {
+    fn add(&mut self, prefix: &str, record: impl IntoIterator<Item = (String, Value)>) {
+        for (name, value) in record {
+            let mut name = clean(&name);
+            if !prefix.is_empty() {
+                name = format!("{prefix}_{name}");
             }
-            value => {
-                flat.insert(name, value);
+            if name == OVERFLOW || name.is_empty() {
+                name.push('_');
             }
+            let is_short = name.len() <= MAX_NAME;
+            let value = match value {
+                Value::Null => continue,
+                Value::Object(nested) if is_short && nested.len() <= self.left => {
+                    self.left -= nested.len();
+                    self.add(&name, nested);
+                    continue;
+                }
+                Value::Object(_) | Value::Array(_) => value.to_string().into(),
+                value => value,
+            };
+            let second = format!("{name}_");
+            let mut names = [name.clone(), second].into_iter();
+            match names.find(|name| is_short && !self.fields.contains_key(name)) {
+                Some(name) => self.fields.insert(name, value),
+                None if self.more.contains_key(&name) => {
+                    let number = self.more.len();
+                    self.more.insert(format!("{name} {number}"), value)
+                }
+                None => self.more.insert(name, value),
+            };
         }
     }
 }
@@ -459,6 +653,103 @@ mod tests {
         );
         assert_eq!(Chunk::decode(&chunk.encode()).unwrap(), chunk);
         assert!(parse(b"{\"a\":", 0, None).is_err());
+    }
+
+    #[test]
+    fn a_nested_record_stays_small() {
+        let depth = 120;
+        let deep = format!("{}1{}", r#"{"abcdefgh":"#.repeat(depth), "}".repeat(depth));
+        let wide = |count: usize| {
+            let fields: Vec<String> = (0..count).map(|n| format!(r#""f{n}":{n}"#)).collect();
+            format!("{{{}}}", fields.join(","))
+        };
+        let long = "n".repeat(5000);
+        let body = format!(
+            r#"{{"a":{deep},"b":{},"c":{},"d":{},"{long}":7,"file":"x"}}"#,
+            wide(900),
+            wide(900),
+            wide(20_000),
+        );
+        let (chunk, failed) = parse(body.as_bytes(), 0, None).unwrap();
+        assert_eq!((chunk.rows.len(), failed), (1, 0));
+        let record: Map<String, Value> = serde_json::from_str(&chunk.rows[0].1).unwrap();
+        assert!(record.len() <= MAX_RECORD_FIELDS);
+        assert!(record.keys().all(|name| name.len() <= MAX_NAME + 100));
+        assert!(chunk.bytes < 3 * body.len(), "{}", chunk.bytes);
+        // nothing is lost
+        assert_eq!(record["file"], "x");
+        assert_eq!(record["b_f899"], 899);
+        assert_eq!(record["c"], Value::from(sorted(&wide(900))));
+        assert_eq!(record["d"], Value::from(wide(20_000)));
+        let more: Map<String, Value> =
+            serde_json::from_str(record[MORE].as_str().unwrap()).unwrap();
+        assert_eq!((more.len(), &more[&long]), (2, &7.into()));
+        let (name, rest) = more.iter().next().unwrap();
+        let levels = name.matches("abcdefgh").count();
+        let rest = rest.as_str().unwrap();
+        assert_eq!(levels + rest.matches("abcdefgh").count(), depth);
+    }
+
+    fn sorted(json: &str) -> String {
+        serde_json::from_str::<Value>(json).unwrap().to_string()
+    }
+
+    #[test]
+    fn a_record_with_too_many_fields_keeps_them_all() {
+        let fields: Vec<String> = (0..3000).map(|n| format!(r#""f{n:04}":{n}"#)).collect();
+        let body = format!("{{{}}}", fields.join(","));
+        let (chunk, _) = parse(body.as_bytes(), 0, Some("berlin")).unwrap();
+        let record: Map<String, Value> = serde_json::from_str(&chunk.rows[0].1).unwrap();
+        assert_eq!(record.len(), MAX_RECORD_FIELDS + 2);
+        assert_eq!(record["cluster"], "berlin");
+        let more: Map<String, Value> =
+            serde_json::from_str(record[MORE].as_str().unwrap()).unwrap();
+        assert_eq!(more.len(), 2000);
+        assert_eq!(more["f2999"], 2999);
+        // what comes after a large value is still found
+        let body = format!(
+            r#"{{"a":[0{}],"node":"n1","_timestamp":1700000000}}"#,
+            ",0".repeat(9998)
+        );
+        let (chunk, _) = parse(body.as_bytes(), 0, None).unwrap();
+        let record: Map<String, Value> = serde_json::from_str(&chunk.rows[0].1).unwrap();
+        assert_eq!(
+            (chunk.rows[0].0, &record["node"]),
+            (1_700_000_000_000_000, &"n1".into())
+        );
+        // even the names alone would need much memory
+        let fields: Vec<String> = (0..20_000).map(|n| format!(r#""f{n}":{n}"#)).collect();
+        let body = format!("{{{}}}", fields.join(","));
+        let (chunk, _) = parse(body.as_bytes(), 0, None).unwrap();
+        let record: Map<String, Value> = serde_json::from_str(&chunk.rows[0].1).unwrap();
+        assert_eq!(record["message"], body);
+    }
+
+    #[test]
+    fn a_nested_or_misspelt_name_does_not_replace_a_field() {
+        let fields = |json: &str| Value::Object(flatten(serde_json::from_str(json).unwrap()));
+        let nested = fields(r#"{"a":{"b":"nested"},"a_b":"own"}"#);
+        assert_eq!(nested, json!({"a_b": "own", "a_b_": "nested"}));
+        let many = fields(r#"{"A_b":1,"a_b":"own","a~b":22,"a-b":33}"#);
+        assert_eq!((&many["a_b"], &many["a_b_"]), (&json!("own"), &json!(1)));
+        let more = many[MORE].as_str().unwrap();
+        assert!(more.contains("22") && more.contains("33"));
+    }
+
+    #[test]
+    fn small_requests_cannot_need_much_memory() {
+        let body = format!("[{}{{}}]", "{},".repeat(5_000_000));
+        let result = parse(body.as_bytes(), 0, None);
+        assert!(matches!(result, Err(Refused::TooLarge)));
+        // what is no record needs none at all
+        let body = format!("[{}0]", "0,".repeat(5_000_000));
+        assert_eq!(parse(body.as_bytes(), 0, None).unwrap().1, 5_000_001);
+        // deeper than the JSON library reads
+        let body = format!(r#"{{"a":{}{},"b":1}}"#, "[".repeat(9000), "]".repeat(9000));
+        let (chunk, _) = parse(body.as_bytes(), 0, None).unwrap();
+        assert!(chunk.rows[0].1.ends_with(r#"","b":1}"#));
+        assert!(parse(br#"[{"a":1},{"b"}]"#, 0, None).is_err());
+        assert!(parse(br#"[{"a":1}"#, 0, None).is_err());
     }
 
     #[test]

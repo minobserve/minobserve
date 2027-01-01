@@ -69,13 +69,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(THREADS)
         .max_blocking_threads(4 * THREADS)
         .thread_keep_alive(Duration::from_secs(1))
         .enable_all()
-        .build()?
-        .block_on(run())
+        .build()?;
+    let result = runtime.block_on(run());
+    // does not wait for requests that are still being parsed
+    runtime.shutdown_background();
+    result
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
