@@ -135,7 +135,11 @@ image, it is in `/licenses`.
 
 To make one: set the version in the four `Cargo.toml` and the date in [CHANGELOG.md](CHANGELOG.md), wait
 for CI on `main`, and push the tag, such as `v0.1.0`. A workflow builds it all and leaves a draft, which a
-person checks and publishes.
+person checks and publishes. The images are at `ghcr.io` before that, as soon as the workflow ends. So try a
+version such as `0.1.0-rc.1` first.
+
+Once, in the settings on GitHub: give the environment `release` a reviewer, without whom the workflow cannot
+publish anything. After the first release, make the two packages public, since GitHub creates them as private.
 
 ## License
 

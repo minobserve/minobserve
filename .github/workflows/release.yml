@@ -50,6 +50,8 @@ jobs:
     needs: pack
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # can have a reviewer in the settings, who also sees if a tag has another workflow
+    environment: release
     # nothing of the build runs with these rights
     permissions: { contents: write, packages: write, id-token: write, attestations: write }
     env:
