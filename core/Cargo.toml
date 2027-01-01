@@ -6,6 +6,7 @@ license = "AGPL-3.0-only"
 description = "The durable log of the agent and the server, with proofs"
 
 [dependencies]
+libc = "0.2"
 crc32fast = "1"
 vstd = "=0.0.0-2026-12-20-0236"
 

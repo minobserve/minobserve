@@ -14,6 +14,8 @@ pub fn now() -> i64 {
 
 /// The records of one call, before compression. The server takes 32 MB.
 const MAX_OUT: usize = 4 << 20;
+/// The server puts more fields than this together into one, which must not happen to the labels.
+const MAX_FIELDS: usize = 1000;
 
 /// Whether a container runtime wrote the file, and what its records have in common.
 pub fn file_labels(path: &Path, labels: &Labels) -> (bool, Labels) {
@@ -96,11 +98,14 @@ pub fn write(
         true => serde_json::from_str(&message).unwrap_or_default(),
         false => Map::new(),
     };
-    if !record.is_empty() {
+    // with one for the stream and one for the time, which can both have to be there twice
+    let count = record.len() + labels.len() + 4;
+    if !record.is_empty() && count <= MAX_FIELDS {
         let mut names: Vec<_> = labels.keys().map(|name| clean_name(name)).collect();
         names.extend(stream.map(|_| "stream".into()));
         rename("", &mut record, &names);
     } else {
+        record.clear();
         record.insert("message".into(), Value::String(message.into_owned()));
     }
     let labels = labels.iter().map(|(k, v)| (k.as_str(), v.as_str()));
@@ -246,6 +251,19 @@ mod tests {
             assert_eq!(has("my_node"), 1, "{line}");
             assert!(all.iter().any(|(_, value)| value.as_i64() == Some(1)));
         }
+    }
+
+    #[test]
+    fn a_line_with_too_many_fields_stays_text() {
+        let fields: Vec<_> = (0..MAX_FIELDS).map(|n| format!("\"f{n}\":1")).collect();
+        let line = format!("{{{}}}", fields.join(","));
+        let (records, _) = read(&line, true, false);
+        assert_eq!(
+            (&records[0]["message"], &records[0]["node"]),
+            (&line.into(), &"a".into())
+        );
+        let (records, _) = read(&format!("{{{}}}", fields[..990].join(",")), true, false);
+        assert_eq!(records[0]["f989"], 1);
     }
 
     #[test]

@@ -13,7 +13,7 @@ agent stops reading log files until there is space again, and then goes on where
 | `MINOBSERVE_ORG` | `default` | |
 | `MINOBSERVE_CA_FILE` | public authorities | the certificates to trust instead, as PEM |
 | `MINOBSERVE_CERT_FILE`, `MINOBSERVE_KEY_FILE` | | the [certificate](#client-certificate) of the agent and its key, as PEM |
-| `MINOBSERVE_DATA_DIR` | `./data/`, in the image `/data` | the queue, which has to survive restarts |
+| `MINOBSERVE_DATA_DIR` | `./data/`, in the image `/data` | the queue, which has to survive restarts. It should be a directory of its own |
 | `MINOBSERVE_MAX_DISK_MB` | 256 | how much can wait for the server, at least 16 |
 | `MINOBSERVE_LOGS` | | log files, such as `/var/log/*.log,/srv/*/logs/*.log` |
 | `MINOBSERVE_JOURNAL` | | the root of the machine whose systemd [journal](#journal-and-syslog) is wanted, such as `/` |
@@ -46,6 +46,7 @@ the queue.
   "made a link to this file of another user", put the real path of the file in `MINOBSERVE_LOGS`.
 - Labels of the agent win. If a JSON line has a field of the same name, also with other punctuation or
   capitals, this field gets a `_` at its end.
+  A JSON line with about 1000 fields or more stays text in `message`.
 - Below a `pods` directory, as in `/var/log/pods/*/*/*.log`, the agent reads the format of
   container runtimes. The records get the time of the line and the fields `namespace`, `pod`,
   `container` and `stream`. Lines that the runtime has split are joined.
@@ -59,7 +60,8 @@ can make the agent send records again, but not skip any.
 A record leaves the queue once the server has said that it is saved. Each other reply, such as that
 of the login page of a network, only makes the agent try again, with two exceptions:
 
-- After status 413, the agent sends the batch in smaller parts.
+- After status 413, the agent sends the batch in smaller parts. If a proxy refuses even a single record,
+  the agent keeps it and all after it, and says so. The proxy then needs a higher limit: up to 32 MB.
 - After status 400 with the JSON body of the server, it looks for the records that the server
   refuses, and sends the others. The refused ones go to files in the directory `refused` of
   `MINOBSERVE_DATA_DIR`, and a message on stderr has the name of the file and the reason. The same
