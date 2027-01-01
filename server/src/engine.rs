@@ -37,6 +37,7 @@ use lance_core::{Result, cache::LanceCache};
 use minobserve_core::{
     disk::Location,
     journal::{Durable, Journal},
+    private::create_private_dir,
 };
 use tokio::sync::{Notify, oneshot};
 
@@ -358,7 +359,7 @@ impl Write {
 impl Engine {
     pub async fn open(config: Config) -> Result<Arc<Self>> {
         let dir = &config.data_dir;
-        fs::create_dir_all(dir)?;
+        create_private_dir(dir)?;
         let lock = File::create(dir.join("lock"))?;
         lock.try_lock()
             .map_err(|e| io::Error::other(format!("Another server uses this directory: {e}")))?;
