@@ -12,6 +12,7 @@ use std::{
 
 use crate::{
     buffer::{Buffer, Header, Kind, Position},
+    open::open,
     records::{self, Labels},
 };
 
@@ -89,7 +90,7 @@ fn find_offset(file: &File, mut known: Vec<&Position>) -> io::Result<Option<(u64
 
 impl Log {
     fn open(path: PathBuf, known: &[Position], labels: &Labels) -> io::Result<Self> {
-        let file = File::open(&path)?;
+        let file = open(&path)?;
         let (dev, ino) = id(&file.metadata()?);
         let own = known.iter().filter(|p| (p.dev, p.ino) == (dev, ino));
         let mut found = find_offset(&file, own.collect())?;
@@ -199,10 +200,29 @@ impl Collector {
         }
     }
 
+    /// What a pattern finds. The first time, it says if there is no file, since it may be misspelt.
+    fn find(&self, pattern: &str) -> Vec<PathBuf> {
+        let (mut paths, mut problem) = (vec![], None);
+        for path in glob::glob(pattern).into_iter().flatten() {
+            match path {
+                Ok(path) => paths.push(path),
+                Err(error) => problem = Some(error),
+            }
+        }
+        let is_file = |path: &PathBuf| fs::metadata(path).is_ok_and(|m| m.is_file());
+        if self.known.is_some() && !paths.iter().any(is_file) {
+            match problem {
+                Some(error) => eprintln!("{pattern} cannot be read: {error}"),
+                None if paths.is_empty() => eprintln!("There is no file {pattern} yet"),
+                None => eprintln!("{pattern} is no file. For a directory, add /*.log"),
+            }
+        }
+        paths
+    }
+
     /// The files of the patterns, and what log rotation has made from them.
     fn paths(&self) -> Vec<PathBuf> {
-        let patterns = self.patterns.iter().filter_map(|p| glob::glob(p).ok());
-        let mut paths: Vec<PathBuf> = patterns.flatten().flatten().collect();
+        let mut paths: Vec<PathBuf> = self.patterns.iter().flat_map(|p| self.find(p)).collect();
         let mut dirs: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
         for path in paths.clone() {
             let dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();

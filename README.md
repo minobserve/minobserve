@@ -64,16 +64,17 @@ moments at which a machine can stop:
 | | Theorem |
 |---|---|
 | The log that both programs write ([frame.rs](core/src/frame.rs), [journal.rs](core/src/journal.rs)) | After any crash, failed write or failed sync, a restart finds all records that were committed, in order. Damage at the end of a file hides none of them, and nothing is appended after it. |
-| The queue of the agent ([queue.rs](core/src/queue.rs)) | Each accepted batch is found after a restart, or the server has confirmed it: `nothing_is_lost`. A queue that says it is empty has nothing left to send. A restart never finds the queue in a state that it refuses. |
+| The queue of the agent ([queue.rs](core/src/queue.rs)) | Each accepted batch is found after a restart, or was given up for a `Receipt`, see below: `nothing_is_lost`. A queue that says it is empty has nothing left to send. A restart never finds the queue in a state that it refuses. |
 | Lines ([lines.rs](core/src/lines.rs)) | Splitting a file into lines skips no byte. |
-| The whole way ([system.rs](core/proofs/system.rs)) | A line is always at the server, in the queue, or still in its file, and there is always a way on after which all lines are in the tables. |
+| The whole way ([system.rs](core/proofs/system.rs)) | For lines that the server takes: each is always at the server, in the queue, or still in its file, and there is always a way on after which all are in the tables. |
 | Taking over on S3 ([takeover.rs](core/proofs/takeover.rs)) | With the [log on S3](server#when-the-disk-does-not-last), each later server finds all confirmed records, even while old servers go on, and requests arrive late or repeatedly. |
 
 The first three are about the code that runs. The last two are about models of the design. They have the
 network, lost, late and repeated messages, and the logs.
 
 Types carry two results into the code that is not proven. The queue gives up a batch only for a
-`Receipt`, which needs a reply of the server. The server can only send a success with a `Durable`,
+`Receipt`, which needs a reply of the server or, for records that the server refuses for good, a synced
+copy in another directory. The server can only send a success with a `Durable`,
 which only a synced write to the log creates, or with a `Saved`, which needs a write to S3 and a check
 after it.
 
@@ -98,6 +99,8 @@ after it.
 - **Lines written between the copy and the truncation** of a log rotation with `copytruncate`.
 - **Metrics while the agent is not running**, since a scrape only sees the present. While the disk
   or the queue is full, the agent keeps 4 MB of compressed metrics in its memory.
+- **Records that the server refuses for good**, if there are too many of them. The agent
+  [puts them aside](agent#log-files), and deletes the oldest at a limit.
 - **Old records at the disk limit of the server**, by design, unless it has S3.
 
 ## Test

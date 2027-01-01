@@ -3,26 +3,31 @@
 
 mod buffer;
 mod config;
+mod delivery;
 mod files;
 mod http;
 mod journal;
 mod metrics;
+mod open;
 mod records;
 mod system;
 
 use std::{
     collections::VecDeque,
+    env,
     error::Error,
-    fs::{self, File},
+    fs::File,
     panic, process, thread,
     time::{Duration, Instant},
 };
 
 use buffer::{Buffer, Header, Kind};
 use config::Config;
+use delivery::{Delivery, Refused};
 use files::Collector;
 use http::Client;
 use metrics::Requests;
+use minobserve_core::{help::answer, private::create_private_dir};
 use system::System;
 
 const MIN_RETRY: Duration = Duration::from_secs(1);
@@ -132,15 +137,15 @@ fn collect_metrics(config: &Config, buffer: &Buffer, client: &Client) {
     }
 }
 
-/// Sends one batch after the other. Each is sent until the server has it.
-fn send(buffer: &Buffer, client: &Client) {
+/// Sends one batch after the other. Each is sent until the server has it, or has refused it.
+fn send(buffer: &Buffer, delivery: &Delivery) {
     let mut reporter = Reporter::default();
     let mut retry = MIN_RETRY;
     loop {
         let result = buffer.next().map_err(|e| e.to_string()).and_then(|item| {
             let mut result = Ok(());
             let receipt = item.deliver(|payload| {
-                result = client.send(payload);
+                result = delivery.send(payload);
                 result.is_ok()
             });
             receipt
@@ -170,18 +175,29 @@ extern "C" fn stop(_: libc::c_int) {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    if let Some(text) = answer(
+        env::args().skip(1),
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_VERSION"),
+        include_str!("../README.md"),
+    )? {
+        println!("{text}");
+        return Ok(());
+    }
     // The first process of a container gets no default action for signals.
     for signal in [libc::SIGTERM, libc::SIGINT] {
         // SAFETY: the handler only ends the process
         unsafe { libc::signal(signal, stop as *const () as libc::sighandler_t) };
     }
     let config = Config::from_env()?;
-    fs::create_dir_all(&config.data_dir)?;
+    create_private_dir(&config.data_dir)?;
     let lock = File::create(config.data_dir.join("lock"))?;
     lock.try_lock()
         .map_err(|e| format!("Another agent uses this directory: {e}"))?;
     let buffer = Buffer::open(config.data_dir.join("queue"), config.max_disk)?;
     let client = Client::new(&config)?;
+    let refused = Refused::new(config.data_dir.join("refused"), config.max_disk / 16);
+    let delivery = Delivery::new(&client, &refused);
     println!("Sending to {}", config.url);
     // a panic must not leave the agent half alive
     panic::set_hook(Box::new(|info| {
@@ -189,7 +205,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         process::abort();
     }));
     thread::scope(|scope| {
-        scope.spawn(|| send(&buffer, &client));
+        scope.spawn(|| send(&buffer, &delivery));
         if !config.logs.is_empty() {
             scope.spawn(|| collect_logs(&config, &buffer));
         }
