@@ -17,6 +17,7 @@ TLS: put it behind a proxy if others can reach the network.
 | `MINOBSERVE_GATEWAY_PASSWORD` | off | lets a gateway name the cluster, see [below](#client-certificates) |
 | `MINOBSERVE_CLUSTER_HEADER` | `x-mo-cluster` | the header in which it does so |
 | `MINOBSERVE_CLIENT_IP_HEADER` | off | the header in which a proxy puts the address of the client, see [below](#logins-and-connections) |
+| `MINOBSERVE_MAX_CONNECTIONS` | 1024 | fewer if the limit for open files is low |
 | `MINOBSERVE_ADDR`, `MINOBSERVE_PORT` | `0.0.0.0`, `5080` | |
 | `MINOBSERVE_DATA_DIR` | `./data/`, in the image `/data` | |
 | `MINOBSERVE_MAX_DISK_MB` | 80% of the free space at the start | the oldest records make room for new ones |
@@ -51,11 +52,15 @@ arrive twice.
 
 - A request can have 32 MB after decompression, and its records can need 64 MB of memory. Otherwise
   the reply has status 413, and the client has to send fewer records at once.
-- All requests together can need about 100 MB. Beyond that they get status 503, and a client that
-  sends nothing for 30 seconds in the middle of a request gets 408. Both can be sent again.
+- All requests together can need about 100 MB, and those of one login two thirds of it. Beyond that they
+  get status 503. A client that sends nothing for 30 seconds in the middle of a request gets 408, as does
+  one that is slower than 16 KB/s after a minute. Both can be sent again.
+- A series can have 1000 labels. Otherwise the whole request gets status 400.
 - A log record can have 1000 fields. More of them, and those whose name has more than 256 bytes, are
   together in the field `more_fields` as JSON text. Objects that would exceed these limits stay JSON
-  text too, as does a record or field with more than 10,000 values. Nothing is left out.
+  text too, as does a record or field with more than 10,000 values. Nothing is left out. If two
+  names become the same, the one that is already in its final form and not nested keeps it, and another
+  gets a `_` at its end.
 
 ## Logins and connections
 
@@ -69,8 +74,9 @@ arrive twice.
   lasting disk, an ended session works again after a restart until its 7 days are over. A new main
   password ends all sessions.
 - The cookie gets `Secure` if the browser uses HTTPS. No other site can show the UI in a frame.
-- A client has 20 seconds for the head of a request, and there can be 1024 connections, or fewer if the
-  limit for open files is low. One address can have half of them.
+- A client has 20 seconds for the head of a request, and there can be `MINOBSERVE_MAX_CONNECTIONS`.
+  One address can have half of them, or all with `MINOBSERVE_CLIENT_IP_HEADER`, so set that behind a proxy.
+  The log of the server says when connections have to wait or are refused.
 - `/healthz` replies with 200 while the server runs, and says `"status":"writes fail"` if the last write
   has failed, such as with a full disk. `/writez` then replies with 503, for monitoring. Do not use it as
   the readiness probe of Kubernetes: without requests, no write could ever work again.

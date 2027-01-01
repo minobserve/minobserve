@@ -57,6 +57,7 @@ const ENTRY: usize = 100;
 /// The size of a request after decompression, and of one series in it.
 const MAX_SIZE: usize = 32 << 20;
 const MAX_PART: usize = 4 << 20;
+const MAX_LABELS: usize = 1000;
 
 /// The messages of the Prometheus remote write protocol.
 mod proto {
@@ -141,6 +142,22 @@ enum Part {
     Metadata(proto::Metadata),
 }
 
+/// Refuses a series with too many labels before they take memory and time.
+fn check_labels(mut series: &[u8]) -> std::result::Result<(), Refused> {
+    let invalid = |_| Refused::Invalid("The body is no remote write request".to_string());
+    let mut count = 0;
+    while !series.is_empty() {
+        let (tag, wire_type) = decode_key(&mut series).map_err(invalid)?;
+        count += usize::from(tag == 1);
+        if count > MAX_LABELS {
+            let message = format!("A series has more than {MAX_LABELS} labels");
+            return Err(Refused::Invalid(message));
+        }
+        skip_field(wire_type, tag, &mut series, DecodeContext::default()).map_err(invalid)?;
+    }
+    Ok(())
+}
+
 fn each_part(
     mut bytes: &[u8],
     max_part: usize,
@@ -163,6 +180,10 @@ fn each_part(
         bytes = rest;
         if part.len() > max_part {
             return Err(Refused::TooLarge);
+        }
+        // the log has what was accepted, maybe by an older version
+        if tag == 1 && max_part < usize::MAX {
+            check_labels(part)?;
         }
         add(match tag {
             1 => Part::Series(proto::TimeSeries::decode(part).map_err(invalid)?),
@@ -201,8 +222,13 @@ fn mark(series: &mut proto::TimeSeries, cluster: &str) {
     while has(&series.labels, &other) {
         other.insert_str(0, "exported_");
     }
-    let own = series.labels.iter_mut().filter(|l| l.name == CLUSTER);
-    own.for_each(|label| label.name.clone_from(&other));
+    // names are unique in the protocol, and a copy of the new name for each could take much memory
+    let own = series.labels.iter().rposition(|l| l.name == CLUSTER);
+    let own = own.map(|index| std::mem::take(&mut series.labels[index].value));
+    series.labels.retain(|l| l.name != CLUSTER);
+    series
+        .labels
+        .extend(own.map(|value| proto::Label { name: other, value }));
     series.labels.push(proto::Label {
         name: CLUSTER.to_string(),
         value: cluster.to_string(),
@@ -830,5 +856,37 @@ mod tests {
         for bytes in [&b"\x0a\x05\x0a"[..], b"\x0a", b"\x0a\xff"] {
             assert!(matches!(parse(&compress(bytes)), Err(Refused::Invalid(_))));
         }
+    }
+
+    #[test]
+    fn many_labels_cannot_need_much_memory() {
+        let label = |name: String| proto::Label {
+            name,
+            value: "v".into(),
+        };
+        let body = |labels: Vec<proto::Label>| {
+            let request = proto::WriteRequest {
+                timeseries: vec![proto::TimeSeries {
+                    labels,
+                    samples: vec![],
+                }],
+                metadata: vec![],
+            };
+            let request = prost::Message::encode_to_vec(&request);
+            snap::raw::Encoder::new().compress_vec(&request).unwrap()
+        };
+        // both the length of the new name and the number of labels are up to the client
+        let names = (1..MAX_LABELS / 2).map(|n| format!("{}{CLUSTER}", "exported_".repeat(n)));
+        let own = vec![label(CLUSTER.into()); MAX_LABELS / 2];
+        let sent = body(names.map(label).chain(own).collect());
+        let marked = set_cluster(&sent, "berlin").unwrap();
+        let length = |body: &[u8]| snap::raw::decompress_len(body).unwrap();
+        assert!(length(&marked) < length(&sent) + 10_000);
+
+        let empty = body(vec![proto::Label::default(); 1_000_000]);
+        for refused in [set_cluster(&empty, "berlin").err(), parse(&empty).err()] {
+            assert!(matches!(refused, Some(Refused::Invalid(_))));
+        }
+        assert!(parse_saved(&empty).is_ok());
     }
 }

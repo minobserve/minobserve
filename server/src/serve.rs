@@ -21,7 +21,7 @@ use std::{
     net::IpAddr,
     os::fd::{AsRawFd, RawFd},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{Extension, Router};
@@ -35,7 +35,7 @@ use tokio::{
     sync::Semaphore,
 };
 
-use crate::logins::network;
+use crate::{config::Config, logins::network};
 
 /// For the whole head of a request, also of the next one on the same connection.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(20);
@@ -43,7 +43,8 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(20);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 /// Files that the server needs for itself.
 const OWN_FILES: u64 = 128;
-const MAX_CONNECTIONS: u64 = 1024;
+/// How often the log says that there are too many connections.
+const NOTICE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The address of the client, or of a proxy in front of the server.
 #[derive(Clone, Copy)]
@@ -131,29 +132,62 @@ async fn accept(listener: &TcpListener) -> (TcpStream, IpAddr) {
     }
 }
 
+/// How many connections there can be.
+#[derive(Clone, Copy)]
+struct Limits {
+    all: usize,
+    /// From one address.
+    each: usize,
+}
+
+/// Says so on stderr, but not for each connection.
+#[derive(Default)]
+struct Notice(Option<Instant>);
+
+impl Notice {
+    fn say(&mut self, text: impl FnOnce() -> String) {
+        if self.0.is_none_or(|last| last.elapsed() > NOTICE_INTERVAL) {
+            self.0 = Some(Instant::now());
+            eprintln!("{}. MINOBSERVE_MAX_CONNECTIONS can change that", text());
+        }
+    }
+}
+
 /// Runs for as long as the server.
-pub async fn serve(listener: TcpListener, router: Router) -> io::Result<()> {
-    let count = (max_files()?.saturating_sub(OWN_FILES)).clamp(16, MAX_CONNECTIONS);
-    serve_with(listener, router, count as usize, HEAD_TIMEOUT).await
+pub async fn serve(listener: TcpListener, router: Router, config: &Config) -> io::Result<()> {
+    let files = max_files()?.saturating_sub(OWN_FILES);
+    let all = files.min(config.max_connections).max(16) as usize;
+    // behind a proxy, they all come from its address
+    let is_proxied = config.client_ip_header.is_some();
+    let each = if is_proxied { all } else { all / 2 };
+    serve_with(listener, router, Limits { all, each }, HEAD_TIMEOUT).await
 }
 
 async fn serve_with(
     listener: TcpListener,
     router: Router,
-    max_connections: usize,
+    limits: Limits,
     head_timeout: Duration,
 ) -> io::Result<()> {
-    let free = Arc::new(Semaphore::new(max_connections));
+    let free = Arc::new(Semaphore::new(limits.all));
     let counts = Counts::default();
+    let (mut is_full, mut has_half) = (Notice::default(), Notice::default());
     let mut http = http1::Builder::new();
     http.timer(TokioTimer::new());
     http.header_read_timeout(head_timeout);
     loop {
+        if free.available_permits() == 0 {
+            is_full.say(|| format!("All {} connections are in use, and others wait", limits.all));
+        }
         let permit = free.clone().acquire_owned().await;
         let permit = permit.map_err(io::Error::other)?;
         let (stream, address) = accept(&listener).await;
         // one address must not keep all others out
-        let Some(place) = counts.add(address, max_connections / 2) else {
+        let Some(place) = counts.add(address, limits.each) else {
+            has_half.say(|| {
+                let each = limits.each;
+                format!("{address} has {each} connections, and cannot have more")
+            });
             continue;
         };
         limit_reply(stream.as_raw_fd());
@@ -200,7 +234,12 @@ mod tests {
             "/",
             get(async |Extension(Peer(peer)): Extension<Peer>| peer.to_string()),
         );
-        tokio::spawn(serve_with(listener, router, 6, Duration::from_secs(2)));
+        tokio::spawn(serve_with(
+            listener,
+            router,
+            Limits { all: 6, each: 3 },
+            Duration::from_secs(2),
+        ));
         let mut slow = vec![];
         // the last one waits after its request
         for start in [
