@@ -7,6 +7,9 @@ simple graphs, log search, and metrics with PromQL.
 wasm-bindgen version to install, if that is missing. A debug build of the server reads `web/dist`
 from the disk, so that a changed UI needs no new server.
 
+The button *Theme* goes from the theme of the system to light, to dark, and back. The browser keeps the
+choice.
+
 ## Search
 
 | Term | Finds records |

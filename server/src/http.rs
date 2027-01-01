@@ -1265,10 +1265,14 @@ mod tests {
     fn the_page_can_run_with_its_policy() {
         let page = include_str!("../../web/index.html");
         let scripts = page.matches("<script").count();
-        let files = page
-            .matches(r#"<script type="module" src="assets/"#)
-            .count();
-        assert_eq!((scripts, files), (1, 1));
+        let files = [
+            r#"<script src="assets/"#,
+            r#"<script type="module" src="assets/"#,
+        ];
+        assert_eq!(
+            (scripts, files.map(|f| page.matches(f).count())),
+            (2, [1, 1])
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

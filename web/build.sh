@@ -20,7 +20,7 @@ rm -rf "$dist"
 mkdir -p "$dist/assets"
 wasm-bindgen --target web --no-typescript --remove-name-section --remove-producers-section --out-dir "$dist/assets" \
   "$target/wasm32-unknown-unknown/release/minobserve_web.wasm"
-cp style.css "$dist/assets/style.css"
+cp style.css theme.js "$dist/assets/"
 
 # The server lets browsers keep assets/ forever, so a new version needs new names.
 add_hash() {
@@ -32,7 +32,8 @@ add_hash() {
 wasm=$(add_hash minobserve_web_bg.wasm)
 script=$(add_hash minobserve_web.js)
 style=$(add_hash style.css)
+theme=$(add_hash theme.js)
 sed -e "s/SCRIPT/$script/" -e "s/WASM/$wasm/" start.js > "$dist/assets/start.js"
 start=$(add_hash start.js)
-sed -e "s/STYLE/$style/" -e "s/START/$start/" index.html > "$dist/index.html"
+sed -e "s/STYLE/$style/" -e "s/THEME/$theme/" -e "s/START/$start/" index.html > "$dist/index.html"
 du -sh "$dist"
