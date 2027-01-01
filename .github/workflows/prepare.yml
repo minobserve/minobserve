@@ -1,0 +1,39 @@
+# Opens the pull request of a release. Merging it makes the release, see release.yml.
+name: Prepare release
+on:
+  workflow_dispatch:
+    inputs:
+      version: { description: "Such as 0.1.0, or 0.1.0-rc.1 for a trial", type: string, required: true }
+
+permissions: { contents: read }
+
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: { contents: write, pull-requests: write }
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { fetch-depth: 0 }
+      - run: ./version.py prepare "$VERSION"
+      - run: |
+          branch=release/$VERSION
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git commit -am "chore: release $VERSION"
+          git push origin "$branch"
+          {
+            echo "**Approve workflows to run** below starts the checks. Merging this releases $VERSION, once somebody has"
+            echo "approved the job \`publish\`. These are its notes:"
+            echo
+            ./version.py notes "$VERSION"
+          } >"$RUNNER_TEMP/body.md"
+          gh pr create --base main --head "$branch" --title "chore: release $VERSION" --body-file "$RUNNER_TEMP/body.md" || {
+            echo "::error::Actions may not open pull requests here. Open it yourself: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$branch?expand=1"
+            exit 1
+          }

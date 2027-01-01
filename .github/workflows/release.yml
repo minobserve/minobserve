@@ -1,19 +1,43 @@
-# A tag such as v0.1.0 makes a draft of a release, and its images. A person publishes the draft.
-# Other runs only try to build it all.
+# When the pull request of a release gets merged, makes its images and a draft. A person publishes the
+# draft, which creates the tag. Other runs only try to build it all.
 name: Release
 on:
-  push: { tags: ["v[0-9]*"] }
+  push:
+    branches: [main]
+    paths: [server/Cargo.toml, CHANGELOG.md]
   pull_request:
-    paths: [.github/**, "*/Dockerfile", "*.sh", "*.py", web/build.sh]
+    paths: [.github/**, "*/Dockerfile", "*.sh", "*.py", web/build.sh, server/Cargo.toml, CHANGELOG.md]
 
 permissions: { contents: read }
 
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # a later push to main must not cancel a release that waits
+  group: release-${{ github.event_name == 'push' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.version.outputs.release }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - run: ./version.py test
+      - id: version
+        env: { BEFORE: "${{ github.event.before }}" }
+        run: |
+          echo "version=$(sed -n 's/^version = "\(.*\)"/\1/p' server/Cargo.toml)" >>"$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            git cat-file -e "$BEFORE"
+            if ./version.py due "$BEFORE"; then echo release=true >>"$GITHUB_OUTPUT"; fi
+          fi
+
   build:
+    needs: version
+    if: github.event_name != 'push' || needs.version.outputs.release == 'true'
     strategy:
       matrix:
         arch: [amd64, arm64]
@@ -24,7 +48,7 @@ jobs:
       features: ${{ matrix.features }}
 
   pack:
-    needs: build
+    needs: [version, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -32,12 +56,11 @@ jobs:
         with: { persist-credentials: false }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { path: builds, pattern: build-* }
-      - run: ./notes.py --test
-      - run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' server/Cargo.toml)
+      - env: { VERSION: "${{ needs.version.outputs.version }}" }
+        run: |
           for build in builds/*; do
             tar xf "$build/build.tar" -C "$build"
-            ./release.sh "$version" "linux-${build#builds/build-}" "$build" out
+            ./release.sh "$VERSION" "linux-${build#builds/build-}" "$build" out
           done
           # the agent is the same with and without S3
           rm out/minobserve-agent-*-s3.*
@@ -46,38 +69,54 @@ jobs:
         with: { name: release, path: out }
 
   publish:
-    if: github.ref_type == 'tag'
-    needs: pack
+    if: needs.version.outputs.release == 'true'
+    needs: [version, pack]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    # can have a reviewer in the settings; only the rule for tags keeps out a changed workflow
+    # has a reviewer in the settings
     environment: release
     # nothing of the build runs with these rights
-    permissions: { contents: write, packages: write, id-token: write, attestations: write }
+    permissions: { contents: write, packages: write, id-token: write, attestations: write, actions: read }
     env:
       GH_TOKEN: ${{ github.token }}
       IMAGES: ghcr.io/${{ github.repository_owner }}
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with: { persist-credentials: false, fetch-depth: 0 }
-      - id: version
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' server/Cargo.toml)
-          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "The tag has to be v$version"; exit 1; }
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "The commit is not on main"; exit 1; }
-          ./notes.py "$version" >notes.md
-          echo "version=$version" >>"$GITHUB_OUTPUT"
+        with: { persist-credentials: false }
+      - run: |
+          ./version.py notes "$VERSION" >notes.md
+          passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success" --jq .total_count)
+          [ "$passed" != 0 ] || { echo "CI has not passed on this commit. Run this job again after that"; exit 1; }
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$VERSION" --jq '.[].ref')
+          if grep -qxF "refs/tags/v$VERSION" <<<"$tags"; then echo "There is a tag v$VERSION already"; exit 1; fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: release, path: out }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { path: builds, pattern: build-* }
+      # before the images, since GitHub refuses it if main has got other workflows since this commit
+      - run: |
+          case $VERSION in *-*) trial=true ;; *) trial=false ;; esac
+          found=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.tag_name == "v" + env.VERSION) | "\(.draft) \(.target_commitish)"')
+          case $found in
+            "")
+              create=(gh release create "v$VERSION" --draft --target "$GITHUB_SHA" "--prerelease=$trial"
+                --title "$VERSION" --notes-file - --repo "$GITHUB_REPOSITORY")
+              "${create[@]}" <notes.md || {
+                echo "::error::If main has other workflows by now, an admin has to run this, and then this job again:"
+                echo "git fetch origin && git checkout $GITHUB_SHA && ./version.py notes $VERSION | ${create[*]@Q}"
+                exit 1
+              } ;;
+            "true $GITHUB_SHA") echo "Goes on with the draft of an earlier try" ;;
+            *) echo "There is another release v$VERSION already: $found"; exit 1 ;;
+          esac
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - id: images
-        env: { VERSION: "${{ steps.version.outputs.version }}" }
         run: |
           for build in builds/*; do tar xf "$build/build.tar" -C "$build"; done
           publish() { # part, suffix
@@ -113,6 +152,5 @@ jobs:
           subject-name: ${{ env.IMAGES }}/minobserve-server
           subject-digest: ${{ steps.images.outputs.server_s3 }}
           push-to-registry: true
-      - env: { VERSION: "${{ steps.version.outputs.version }}" }
-        run: |
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$VERSION" --notes-file notes.md out/*
+      # an edit of the draft could be refused like its creation, so the archives show that it is complete
+      - run: gh release upload "v$VERSION" --clobber out/*
