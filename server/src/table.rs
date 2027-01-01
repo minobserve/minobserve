@@ -255,6 +255,16 @@ impl Table {
         committed.manifest.as_ref().map(|m| m.schema.clone())
     }
 
+    /// Whether nothing was ever saved.
+    pub fn is_new(&self) -> bool {
+        self.committed.lock().unwrap().manifest.is_none()
+    }
+
+    /// Whether the files have no record and no failed commit could bring one back.
+    pub fn is_empty(&self) -> bool {
+        self.segments().is_empty() && self.is_settled()
+    }
+
     pub fn metadata(&self, key: &str) -> Option<String> {
         let committed = self.committed.lock().unwrap();
         committed
@@ -433,6 +443,17 @@ impl Table {
         }
         self.commit_uploads(to, uploads, claim).await?;
         Ok(sent)
+    }
+
+    /// Deletes what is left on S3 of an empty table.
+    pub async fn delete_upload(&self, to: &Remote) -> Result<()> {
+        let mut uploads = self.uploads.lock().await;
+        if let Some(uploads) = uploads.take() {
+            // an older version could bring records back
+            to.delete_versions_before(uploads.version).await?;
+            to.delete_versions_before(u64::MAX).await?;
+        }
+        Ok(())
     }
 
     async fn read_uploads(&self, to: &Remote) -> Result<Uploads> {

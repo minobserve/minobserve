@@ -73,9 +73,7 @@ fn count(dir: &Path) -> usize {
 }
 
 async fn upload(engine: &Engine) -> Result<u64> {
-    engine
-        .upload_all(engine.config.remote.as_ref().unwrap())
-        .await
+    engine.upload_all().await
 }
 
 async fn write_flushed(engine: &Engine, range: std::ops::Range<i64>) {
@@ -296,4 +294,33 @@ async fn uploads_large_files_in_parts() {
         let found = to.store.inner.get(&path).await.unwrap();
         assert!(found.bytes().await.unwrap() == content, "{size}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_stream_goes_from_s3_too() {
+    let setup = Setup::new();
+    let mut config = setup.config(None);
+    config.max_age = Some(Duration::from_secs(3600));
+    let engine = Engine::open(config).await.unwrap();
+    write_flushed(&engine, 0..200).await;
+    engine.save_once().await.unwrap();
+    assert_eq!(count(&setup.table_on_s3().join("data")), 1);
+    engine.tidy().await.unwrap();
+    // without S3 it has to stay, or a server that takes over would find it again
+    setup.break_link();
+    assert!(engine.save_once().await.is_err());
+    assert!(engine.log_stream("o", "s").is_some());
+    setup.mend_link();
+    engine.save_once().await.unwrap();
+    assert!(engine.log_stream("o", "s").is_none() && engine.metrics("o").is_none());
+    for dir in ["data", "_versions"] {
+        assert_eq!(count(&setup.table_on_s3().join(dir)), 0);
+    }
+    assert!(!setup.data.path().join("logs/o").exists());
+    // a stream with the same name starts again
+    write(&engine, json!([{ "_timestamp": now(), "log": "x" }])).await;
+    engine.flush(&mut None).await.unwrap();
+    engine.save_once().await.unwrap();
+    assert_eq!(count(&setup.table_on_s3().join("data")), 1);
+    assert!(engine.log_stream("o", "s").is_some());
 }

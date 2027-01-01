@@ -34,14 +34,14 @@ pub(super) async fn write(engine: &Engine, records: Value) {
     let (chunk, _) = record::parse(records.to_string().as_bytes(), now(), None).unwrap();
     let stream = "s".to_string();
     let data = Data::Logs { stream, chunk };
-    engine.write("o".into(), data).await.unwrap();
+    engine.write("", "o".into(), data).await.unwrap();
 }
 
 pub(super) async fn write_metric(engine: &Engine, minutes: Range<i64>) {
     let chunk = metrics::Chunk::for_test("m", minutes.map(|m| (T0 + m * 60_000_000, m as f64)));
     let body = metrics::encode_for_test(&chunk);
     let data = Data::Metrics { chunk, body };
-    engine.write("o".into(), data).await.unwrap();
+    engine.write("", "o".into(), data).await.unwrap();
 }
 
 pub(super) async fn search(engine: &Engine, text: &str) -> Vec<Map<String, Value>> {

@@ -16,6 +16,7 @@
 //! A small server for logs and metrics on edge devices. It keeps them in Lance tables, and
 //! acknowledges a write only once it is on the disk.
 
+mod budget;
 mod clusters;
 mod config;
 mod engine;
