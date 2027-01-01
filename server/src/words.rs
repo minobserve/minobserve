@@ -19,6 +19,18 @@
 /// The index has only the start of a longer word.
 pub const MAX_INDEXED: usize = 128;
 
+/// The text in parts of about this size, with each word in only one of them.
+pub fn split(text: &str, size: usize) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        let start = rest.ceil_char_boundary(size);
+        let end = rest[start..].find(|c: char| !c.is_ascii_alphanumeric());
+        let (part, after) = rest.split_at(end.map_or(rest.len(), |end| start + end));
+        rest = after;
+        (!part.is_empty()).then_some(part)
+    })
+}
+
 /// Calls `f` with each word in lower case: runs of ASCII letters and digits, also the parts of
 /// a name in camel case, and each other letter on its own, as Chinese has no spaces.
 pub fn each_word(text: &str, mut f: impl FnMut(&str)) {
@@ -41,8 +53,11 @@ pub fn each_word(text: &str, mut f: impl FnMut(&str)) {
         }
         let word = &rest[..end];
         emit(word);
-        let parts = camel_case_starts(word);
-        if !parts.is_empty() && end <= MAX_INDEXED {
+        let parts = match end <= MAX_INDEXED {
+            true => camel_case_starts(word),
+            false => vec![],
+        };
+        if !parts.is_empty() {
             let ends = parts.iter().copied().chain([end]);
             let starts = [0].into_iter().chain(parts.iter().copied());
             starts
@@ -127,6 +142,23 @@ mod tests {
         let mut words = vec![];
         each_word(text, |word| words.push(word.to_string()));
         words
+    }
+
+    #[test]
+    fn parts_of_a_text_have_the_same_words() {
+        let text = "fooBar  日本語x1, a-é,".repeat(20) + &"x".repeat(50);
+        let words = |text: &str| {
+            let mut words = vec![];
+            each_word(text, |word| words.push(word.to_string()));
+            words
+        };
+        for size in 1..60 {
+            let parts: Vec<&str> = split(&text, size).collect();
+            assert!(parts.iter().all(|part| part.len() < size + 53));
+            assert_eq!(parts.concat(), text);
+            let found: Vec<String> = parts.into_iter().flat_map(words).collect();
+            assert_eq!(found, words(&text), "{size}");
+        }
     }
 
     #[test]

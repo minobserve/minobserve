@@ -270,6 +270,38 @@ async fn counts_by_fields_that_some_segments_lack() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn finds_records_of_many_different_days() {
+    const ROWS: i64 = 20_000;
+    const DAY: i64 = 86_400_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(config(dir.path())).await.unwrap();
+    let day = |n: i64| T0 + DAY * n;
+    let record = |n: i64| {
+        let mut record = json!({ "_timestamp": day(n), "log": format!("line w{n}") });
+        (0..30).for_each(|field| record[format!("f{field}")] = json!(n % 7));
+        record
+    };
+    write(&engine, (0..ROWS).map(record).collect()).await;
+    let logs = engine.log_stream("o", "s").unwrap();
+    let found = async || {
+        let mut found = vec![];
+        for (text, end) in [("", ROWS), ("f3=5", ROWS), ("w17*", ROWS), ("f29=0", 7000)] {
+            let search = Search::new(&logs, text, day(0), day(end));
+            let counts = search.count(Some(DAY), Some("f3")).await.unwrap();
+            let total = search.count(None, None).await.unwrap();
+            let newest = search.records(0, 20).await.unwrap();
+            found.push((counts, total, newest));
+        }
+        found
+    };
+    let expected = found().await;
+    assert_eq!(expected[0].1.values().sum::<u64>(), ROWS as u64);
+    engine.flush(&mut None).await.unwrap();
+    assert_eq!(logs.snapshot().chunks.len(), 0);
+    assert!(found().await == expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_search_finds_the_same_everywhere() {
     const ROWS: i64 = 24_000;
     let searches = [

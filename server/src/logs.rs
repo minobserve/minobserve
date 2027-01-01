@@ -17,6 +17,7 @@
 
 use std::{
     collections::{BTreeSet, HashMap},
+    ops::Range,
     sync::{Arc, Mutex, RwLock},
 };
 
@@ -29,10 +30,12 @@ use crate::{
     engine::now,
     files::{BATCH_ROWS, Files},
     index::{self, Words},
-    record::{Chunk, Fields, Kind, OVERFLOW, Reader, TEXT_FIELDS, TIME, clean_field, to_batch},
+    record::{
+        Chunk, Fields, Kind, OVERFLOW, Reader, TEXT_FIELDS, TIME, Used, clean_field, to_batch,
+    },
     summary::Summary,
     table::{Change, Info, Segment, Segments, Table, merged_info},
-    words::each_word,
+    words::{self, each_word},
 };
 
 /// The fields after these many have no column of their own.
@@ -41,6 +44,11 @@ const MAX_NAMES: usize = 1000;
 const EXTRA_FIELDS: &str = "edge.extra_fields";
 /// Reading all rows of a smaller segment takes less time than opening an index.
 const MIN_INDEXED: u64 = 1 << 20;
+const BATCH_BYTES: usize = 8 << 20;
+/// Fewer values in all columns become one batch, which saves reading the records twice.
+const MAX_VALUES: usize = if cfg!(test) { 1 << 16 } else { 2 << 20 };
+/// A record can have a text of many megabytes.
+const TEXT_PART: usize = 256 << 10;
 
 pub type Chunks = Arc<Vec<Arc<Chunk>>>;
 
@@ -87,6 +95,57 @@ pub struct Snapshot {
     pub chunks: Vec<Arc<Chunk>>,
     pub fields: Arc<Fields>,
     pub segments: Segments,
+}
+
+/// The time of a record, its chunk, and its row there.
+type Place = (i64, u32, u32);
+
+fn json_of<'a>(chunks: &'a Chunks, (_, chunk, row): &Place) -> &'a str {
+    &chunks[*chunk as usize].rows[*row as usize].1
+}
+
+/// Neighbours that go into one batch. It has more than [`BATCH_BYTES`] only if it is one record.
+fn split<T>(rows: &[T], size: impl Fn(&T) -> usize) -> Vec<Range<usize>> {
+    let (mut parts, mut start, mut bytes) = (vec![], 0, 0);
+    for (index, row) in rows.iter().enumerate() {
+        let size = size(row);
+        let is_full = index - start == BATCH_ROWS || bytes + size > BATCH_BYTES;
+        if is_full && index > start {
+            parts.push(start..index);
+            (start, bytes) = (index, 0);
+        }
+        bytes += size;
+    }
+    if start < rows.len() {
+        parts.push(start..rows.len());
+    }
+    parts
+}
+
+/// The names of the columns, and the records with these.
+type Columns = (Vec<String>, Box<dyn Iterator<Item = RecordBatch> + Send>);
+
+fn to_slices(chunks: &Chunks, rows: &[Place], fields: &Fields) -> Columns {
+    let rows = rows.iter().map(|place| (place.0, json_of(chunks, place)));
+    let batch = to_batch(rows, fields, None);
+    let names = batch.schema_ref().fields().iter();
+    let names = names.map(|field| field.name().clone()).collect();
+    let starts = (0..batch.num_rows()).step_by(BATCH_ROWS);
+    let slices =
+        starts.map(move |start| batch.slice(start, BATCH_ROWS.min(batch.num_rows() - start)));
+    (names, Box::new(slices))
+}
+
+/// An empty record takes a place in each column, so this makes only one batch at a time.
+fn to_batches(chunks: Chunks, rows: Vec<Place>, fields: &Fields) -> Columns {
+    let used = Used::by(rows.iter().map(|place| json_of(&chunks, place)), fields);
+    let names = used.names().into_iter().map(String::from).collect();
+    let parts = split(&rows, |place| json_of(&chunks, place).len()).into_iter();
+    let batches = parts.map(move |part| {
+        let rows = rows[part].iter();
+        used.to_batch(rows.map(|place| (place.0, json_of(&chunks, place))))
+    });
+    (names, Box::new(batches))
 }
 
 fn base_schema() -> Result<Schema> {
@@ -255,39 +314,39 @@ impl Logs {
         schema: &Schema,
         raw: usize,
     ) -> Result<Segment> {
-        let mut rows: Vec<(i64, &str)> = chunks
-            .iter()
-            .flat_map(|chunk| chunk.rows.iter().map(|(time, json)| (*time, &**json)))
-            .collect();
-        rows.sort_by_key(|(time, _)| *time);
+        let places = chunks.iter().enumerate().flat_map(|(index, chunk)| {
+            let times = chunk.rows.iter().enumerate();
+            times.map(move |(row, (time, _))| (*time, index as u32, row as u32))
+        });
+        let mut rows: Vec<Place> = places.collect();
+        rows.sort_by_key(|(time, _, _)| *time);
         let info = Info {
             rows: rows.len() as u64,
-            start: rows.first().map_or(0, |(time, _)| *time),
-            end: rows.last().map_or(0, |(time, _)| *time),
+            start: rows.first().map_or(0, |(time, ..)| *time),
+            end: rows.last().map_or(0, |(time, ..)| *time),
             raw: raw as u64,
             saved: Some(now()),
             ..Info::default()
         };
-        let batch = to_batch(rows, fields, None);
-        let names: Vec<String> = batch
-            .schema_ref()
-            .fields()
-            .iter()
-            .map(|field| field.name().clone())
-            .collect();
-        let mut summary = Summary::new(info.start, info.end);
-        let slices: Vec<_> = (0..batch.num_rows())
-            .step_by(BATCH_ROWS)
-            .map(|start| Ok(batch.slice(start, BATCH_ROWS.min(batch.num_rows() - start))))
-            .collect();
-        slices.iter().flatten().for_each(|slice| summary.add(slice));
-        drop(batch);
-        let batches = stream::iter(slices).boxed();
+        let summary = Arc::new(Mutex::new(Summary::new(info.start, info.end)));
+        let (adding, chunks) = (summary.clone(), chunks.clone());
+        let (names, batches) =
+            match raw <= 2 * BATCH_BYTES && rows.len() * fields.len() <= MAX_VALUES {
+                true => to_slices(&chunks, &rows, fields),
+                false => to_batches(chunks, rows, fields),
+            };
         let schema = schema.project(&names)?;
+        let batches = batches.map(move |batch| {
+            adding.lock().unwrap().add(&batch);
+            Ok(batch)
+        });
+        let batches = stream::iter(batches).boxed();
         let mut segment = self.table.write(&schema, batches, info).await?;
+        let summary = std::mem::take(&mut *summary.lock().unwrap());
         if segment.info.raw >= MIN_INDEXED {
-            let words = self.read_words(&segment).await?;
-            let index = words.write(&self.table.files, &segment.name).await?;
+            let mut parts = index::Parts::new(&self.table.files);
+            self.read_words(&segment, &mut parts, 0).await?;
+            let index = parts.write(&segment.name).await?;
             add_index(&mut segment, summary, index)?;
         } else {
             segment.add_summary(&summary, &[])?;
@@ -295,35 +354,41 @@ impl Logs {
         Ok(segment)
     }
 
-    async fn read_words(&self, segment: &Segment) -> Result<index::Builder> {
+    /// Adds the words of a segment whose rows start at `first` in the index.
+    async fn read_words(
+        &self,
+        segment: &Segment,
+        parts: &mut index::Parts<'_>,
+        mut first: u32,
+    ) -> Result<()> {
         let columns: Vec<&str> = TEXT_FIELDS.into_iter().chain([OVERFLOW]).collect();
-        let mut words = index::Builder::default();
         let mut batches = segment.read(Some(&columns), None).await?;
-        let mut first = 0;
         while let Some(batch) = batches.try_next().await? {
             let reader = Reader::new(&batch);
             for row in 0..batch.num_rows() {
                 for text in reader.texts(row) {
-                    each_word(&text, |word| words.add(first + row as u32, word));
+                    for part in words::split(&text, TEXT_PART) {
+                        each_word(part, |word| parts.add(first + row as u32, word));
+                        parts.save_full().await?;
+                    }
                 }
             }
             first += batch.num_rows() as u32;
         }
-        Ok(words)
+        Ok(())
     }
 
     /// Makes one index of those of the segments, in whose order the rows are.
     async fn merge_words(&self, segments: &[Arc<Segment>], name: &str) -> Result<(u64, Words)> {
-        let (mut sources, mut first) = (vec![], 0);
+        let (mut parts, mut first) = (index::Parts::new(&self.table.files), 0);
         for segment in segments {
-            let source = match segment.is_indexed() {
-                true => index::Source::File(segment.name.clone()),
-                false => index::Source::Memory(self.read_words(segment).await?),
-            };
-            sources.push((source, first));
+            match segment.is_indexed() {
+                true => parts.add_index(segment.name.clone(), first),
+                false => self.read_words(segment, &mut parts, first).await?,
+            }
             first += segment.info.rows as u32;
         }
-        index::write(&self.table.files, name, sources).await
+        parts.write(name).await
     }
 
     /// Merges small segments, and returns whether there may be more to do.
@@ -376,5 +441,29 @@ impl Logs {
         };
         self.table.publish(self.table.commit(change).await?);
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batches_have_a_limited_size() {
+        const MB: usize = 1 << 20;
+        let split = |sizes: &[usize]| -> Vec<usize> {
+            let parts = split(sizes, |size| *size);
+            assert!(parts.iter().flat_map(Clone::clone).eq(0..sizes.len()));
+            parts.iter().map(ExactSizeIterator::len).collect()
+        };
+        assert!(split(&[]).is_empty());
+        assert_eq!(split(&[7 * MB, 7 * MB]), [1, 1]);
+        assert_eq!(split(&[4 * MB, 4 * MB, 1]), [2, 1]);
+        assert_eq!(split(&[1, 30 * MB, 1, 1]), [1, 1, 2]);
+        assert_eq!(split(&[30 * MB]), [1]);
+        assert_eq!(
+            split(&vec![9; 2 * BATCH_ROWS + 1]),
+            [BATCH_ROWS, BATCH_ROWS, 1]
+        );
     }
 }

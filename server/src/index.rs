@@ -27,6 +27,7 @@ use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result, datatypes::Schema};
 use roaring::RoaringBitmap;
+use uuid::Uuid;
 
 use crate::{
     files::{Batches, Files},
@@ -85,34 +86,123 @@ impl Rows {
 
 type Entry = (String, Vec<u8>);
 
-/// Collects the words of a segment in memory.
+/// What a word needs in the memory beside its text and rows.
+const ENTRY: usize = 128;
+/// With more in the memory, the words so far go to a file.
+const MAX_MEMORY: usize = if cfg!(test) { 1 << 17 } else { 32 << 20 };
+
+/// Collects words in memory.
 #[derive(Default)]
-pub struct Builder(HashMap<String, Rows>);
+struct Builder {
+    words: HashMap<String, Rows>,
+    /// About what it needs.
+    memory: usize,
+}
 
 impl Builder {
     /// The rows must come in ascending order.
-    pub fn add(&mut self, row: u32, word: &str) {
+    fn add(&mut self, row: u32, word: &str) {
         // a longer word is ASCII, so any position is the start of a character
         let word = &word[..word.len().min(MAX_INDEXED)];
-        match self.0.get_mut(word) {
-            Some(rows) => rows.push(row),
+        match self.words.get_mut(word) {
+            Some(rows) => {
+                let before = rows.bytes.capacity();
+                rows.push(row);
+                self.memory += rows.bytes.capacity() - before;
+            }
             None => {
                 let mut rows = Rows::default();
                 rows.push(row);
-                self.0.insert(word.to_string(), rows);
+                self.memory += ENTRY + word.len() + rows.bytes.capacity();
+                self.words.insert(word.to_string(), rows);
             }
         }
     }
 
     fn entries(self) -> VecDeque<Entry> {
-        let entries = self.0.into_iter().map(|(word, rows)| (word, rows.bytes));
+        let entries = self
+            .words
+            .into_iter()
+            .map(|(word, rows)| (word, rows.bytes));
         let mut entries: Vec<Entry> = entries.collect();
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         entries.into()
     }
+}
 
-    pub async fn write(self, files: &Files, name: &str) -> Result<(u64, Words)> {
-        write(files, name, vec![(Source::Memory(self), 0)]).await
+/// Collects words in the memory and, if there are many, in files that become one in the end.
+pub struct Parts<'a> {
+    files: &'a Files,
+    /// Of all rows, in ascending order.
+    sources: Vec<(Source, u32)>,
+    builder: Builder,
+    /// What the sources in the memory need.
+    memory: usize,
+    /// Files that only this needs.
+    saved: Vec<String>,
+}
+
+impl Drop for Parts<'_> {
+    fn drop(&mut self) {
+        self.saved
+            .iter()
+            .for_each(|name| self.files.delete_index(name));
+    }
+}
+
+impl<'a> Parts<'a> {
+    pub fn new(files: &'a Files) -> Self {
+        Self {
+            files,
+            sources: vec![],
+            builder: Builder::default(),
+            memory: 0,
+            saved: vec![],
+        }
+    }
+
+    /// The rows must come in ascending order.
+    pub fn add(&mut self, row: u32, word: &str) {
+        self.builder.add(row, word);
+    }
+
+    /// Adds the index with this name, whose rows start at `first`.
+    pub fn add_index(&mut self, name: String, first: u32) {
+        self.finish_builder();
+        self.sources.push((Source::File(name), first));
+    }
+
+    fn finish_builder(&mut self) {
+        if !self.builder.words.is_empty() {
+            let builder = std::mem::take(&mut self.builder);
+            self.memory += builder.memory;
+            self.sources.push((Source::Memory(builder), 0));
+        }
+    }
+
+    /// Makes room in the memory if it is needed.
+    pub async fn save_full(&mut self) -> Result<()> {
+        if self.memory + self.builder.memory <= MAX_MEMORY {
+            return Ok(());
+        }
+        self.finish_builder();
+        for index in 0..self.sources.len() {
+            if matches!(self.sources[index].0, Source::Memory(_)) {
+                let name = format!("{}.part", Uuid::new_v4().simple());
+                self.saved.push(name.clone());
+                let file = Source::File(name.clone());
+                let source = std::mem::replace(&mut self.sources[index].0, file);
+                write(self.files, &name, vec![(source, 0)]).await?;
+            }
+        }
+        self.memory = 0;
+        Ok(())
+    }
+
+    /// Writes one index with everything. Returns its size and what is in it.
+    pub async fn write(mut self, name: &str) -> Result<(u64, Words)> {
+        self.finish_builder();
+        write(self.files, name, std::mem::take(&mut self.sources)).await
     }
 }
 
@@ -172,7 +262,7 @@ pub struct Words {
     pub hashes: Vec<u32>,
 }
 
-pub enum Source {
+enum Source {
     Memory(Builder),
     /// The index with this name.
     File(String),
@@ -283,7 +373,7 @@ fn arrow_schema() -> Arc<ArrowSchema> {
 
 /// Writes one index for the sources, each of which starts at its own row, in ascending order.
 /// Returns the size of the file, and what is in it.
-pub async fn write(files: &Files, name: &str, sources: Vec<(Source, u32)>) -> Result<(u64, Words)> {
+async fn write(files: &Files, name: &str, sources: Vec<(Source, u32)>) -> Result<(u64, Words)> {
     let words = Arc::new(Mutex::new(Words::default()));
     let mut merge = Merge {
         cursors: vec![],
@@ -401,13 +491,22 @@ mod tests {
         let files = Files::new(dir.path().to_path_buf(), None, cache)
             .await
             .unwrap();
-        let whole = builder(0..ROWS, 0).write(&files, "whole").await.unwrap();
+        let mut parts = Parts::new(&files);
+        for row in 0..ROWS {
+            words(row).iter().for_each(|word| parts.add(row, word));
+            parts.save_full().await.unwrap();
+        }
+        assert!(parts.saved.len() > 1, "{}", parts.builder.memory);
+        let whole = parts.write("whole").await.unwrap();
+        assert_eq!(dir.path().join("text").read_dir().unwrap().count(), 1);
         let mut sources = vec![];
         for (index, start) in (0..ROWS).step_by(3000).enumerate() {
             let part = builder(start..start + 3000, start);
             let name = format!("part{index}");
             let source = if index % 2 == 0 {
-                part.write(&files, &name).await.unwrap();
+                write(&files, &name, vec![(Source::Memory(part), 0)])
+                    .await
+                    .unwrap();
                 Source::File(name)
             } else {
                 Source::Memory(part)
