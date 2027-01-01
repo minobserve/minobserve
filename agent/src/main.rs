@@ -14,6 +14,7 @@ mod system;
 
 use std::{
     collections::VecDeque,
+    env,
     error::Error,
     fs::File,
     panic, process, thread,
@@ -26,7 +27,7 @@ use delivery::{Delivery, Refused};
 use files::Collector;
 use http::Client;
 use metrics::Requests;
-use minobserve_core::private::create_private_dir;
+use minobserve_core::{help::answer, private::create_private_dir};
 use system::System;
 
 const MIN_RETRY: Duration = Duration::from_secs(1);
@@ -174,6 +175,15 @@ extern "C" fn stop(_: libc::c_int) {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    if let Some(text) = answer(
+        env::args().skip(1),
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_VERSION"),
+        include_str!("../README.md"),
+    )? {
+        println!("{text}");
+        return Ok(());
+    }
     // The first process of a container gets no default action for signals.
     for signal in [libc::SIGTERM, libc::SIGINT] {
         // SAFETY: the handler only ends the process

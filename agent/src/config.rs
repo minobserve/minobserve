@@ -1,5 +1,7 @@
 use std::{collections::BTreeMap, env, path::PathBuf, str::FromStr, time::Duration};
 
+use ureq::http::Uri;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     /// The server with its organization, such as `http://server:5080/api/default`.
@@ -64,11 +66,43 @@ fn pair(first: &str, second: &str) -> Result<Option<(String, String)>, String> {
     }
 }
 
+/// Reads it like the HTTP client, which could otherwise fail only later, and then forever.
+fn is_address(url: &str) -> bool {
+    let Ok(uri) = url.parse::<Uri>() else {
+        return false;
+    };
+    let (Some(host), Some(authority)) = (uri.host(), uri.authority()) else {
+        return false;
+    };
+    let authority = authority.as_str();
+    let address = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
+    // the library ignores a port that is no number
+    let has_port = address != host;
+    matches!(uri.scheme_str(), Some("http" | "https"))
+        && !host.is_empty()
+        && (!has_port || uri.port_u16().is_some())
+}
+
+/// What the address has as one part of its path. Otherwise the records would go elsewhere.
+fn is_path_part(name: &str) -> bool {
+    !name.contains(['/', '?', '#', '%']) && !matches!(name, "." | "..")
+}
+
+fn check_url(name: &str, url: &str) -> Result<(), String> {
+    is_address(url).then_some(()).ok_or(format!(
+        "{name}={url} has to be an address like https://example.com:5080"
+    ))
+}
+
 impl Config {
     pub fn from_env() -> Result<Self, String> {
         let required = |name: &str| var(name).ok_or(format!("{name} has to be set"));
         let server = required("MINOBSERVE_URL")?;
         let org = var("MINOBSERVE_ORG").unwrap_or("default".into());
+        check_url("MINOBSERVE_URL", &server)?;
+        if server.contains(['?', '#']) {
+            return Err(format!("MINOBSERVE_URL={server} cannot have a ? or #"));
+        }
         let config = Self {
             url: format!("{}/api/{org}", server.trim_end_matches('/')),
             login: pair("MINOBSERVE_USER", "MINOBSERVE_PASSWORD")?,
@@ -88,6 +122,25 @@ impl Config {
             scrape_interval: Duration::from_secs(number("MINOBSERVE_SCRAPE_INTERVAL", 60)?.max(1)),
             labels: labels("MINOBSERVE_LABELS")?,
         };
+        for (name, part) in [("ORG", &org), ("STREAM", &config.stream)] {
+            if !is_path_part(part) {
+                return Err(format!(
+                    "MINOBSERVE_{name}={part} cannot have any of / ? # %"
+                ));
+            }
+        }
+        let address = format!("{}/{}/_json", config.url, config.stream);
+        if !is_address(&address) {
+            let names = "MINOBSERVE_URL, _ORG and _STREAM";
+            return Err(format!("{names} give no valid address: {address}"));
+        }
+        for target in &config.scrape {
+            check_url("MINOBSERVE_SCRAPE", target)?;
+        }
+        for pattern in &config.logs {
+            glob::Pattern::new(pattern)
+                .map_err(|e| format!("MINOBSERVE_LOGS={pattern} is not valid: {e}"))?;
+        }
         if config.login.is_none() && config.client_cert.is_none() {
             return Err("MINOBSERVE_USER or MINOBSERVE_CERT_FILE has to be set".into());
         }
@@ -126,6 +179,47 @@ impl Config {
             system: None,
             scrape_interval: Duration::ZERO,
             labels: BTreeMap::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_addresses_of_servers_are_urls() {
+        for url in [
+            "http://a",
+            "https://example.com:5080/x",
+            "http://10.0.0.1:5080",
+            "http://[::1]:5080",
+            "http://[::1]",
+            "http://logs:logs@logs:5080",
+            "http://a/metrics?format=text",
+        ] {
+            assert!(is_address(url), "{url}");
+        }
+        for url in [
+            "example.com",
+            "example.com:5080",
+            "ftp://a",
+            "https://",
+            "https:///logs",
+            "http://:5080",
+            "https://example .com",
+            "http://a:b",
+            "http://logs:logs",
+            "http://logs:logs@logs:logs",
+            "http://[::1]:x",
+        ] {
+            assert!(!is_address(url), "{url}");
+        }
+        for name in ["default", "My.App", "app-1_x"] {
+            assert!(is_path_part(name), "{name}");
+        }
+        for name in ["a/b", "a?b", "a#b", "a%2Fb", "..", "."] {
+            assert!(!is_path_part(name), "{name}");
         }
     }
 }
