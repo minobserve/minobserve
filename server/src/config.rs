@@ -44,6 +44,7 @@ pub struct Config {
     pub gateway: Option<Gateway>,
     /// Where a proxy in front of the server puts the address of the client.
     pub client_ip_header: Option<HeaderName>,
+    pub max_connections: u64,
     /// How long a write waits for others to share its fsync.
     pub sync_delay: Duration,
     /// How much may be only in memory and the log before it is written to files.
@@ -127,6 +128,7 @@ impl Config {
                 .into(),
             gateway: gateway(&user)?,
             client_ip_header: client_ip_header.transpose()?,
+            max_connections: number("MINOBSERVE_MAX_CONNECTIONS", 1024)?,
             user,
             password: required("MINOBSERVE_PASSWORD")?,
             clusters_file: var("MINOBSERVE_CLUSTERS_FILE").map(PathBuf::from),
@@ -153,6 +155,7 @@ impl Config {
             clusters_file: None,
             gateway: None,
             client_ip_header: None,
+            max_connections: 1024,
             sync_delay: Duration::ZERO,
             memory_limit: 16 << 20,
             flush_interval: Duration::from_secs(600),

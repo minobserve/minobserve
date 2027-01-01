@@ -16,10 +16,10 @@
 //! The HTTP API, whose addresses for writing are those of OpenObserve.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io,
     net::{IpAddr, Ipv4Addr},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -63,9 +63,15 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BODY: usize = 32 << 20;
 /// Enough for the largest request, as its body and then as records.
 const WRITE_MEMORY: usize = MAX_BODY + MAX_CHUNK + (2 << 10);
+/// How much of it the requests of one login can have, so that none keeps the others out.
+const LOGIN_MEMORY: usize = MAX_CHUNK + (2 << 10);
+/// One login cannot have them all.
 const PARSERS: usize = 2;
 /// How long a client can send nothing in the middle of a request.
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
+/// The time for a body, and a second more for each so many bytes of it.
+const BODY_TIME: Duration = Duration::from_secs(60);
+const BODY_SPEED: usize = 16 << 10;
 const MAX_ROWS: usize = 100_000;
 
 #[derive(RustEmbed)]
@@ -85,10 +91,46 @@ struct App {
     memory: Arc<Semaphore>,
     /// How many of them can be parsed at once.
     parsers: Arc<Semaphore>,
+    shares: Arc<Mutex<HashMap<Login, Arc<Share>>>>,
+}
+
+/// What the requests of one login can have at most.
+struct Share {
+    memory: Arc<Semaphore>,
+    parsers: Arc<Semaphore>,
+}
+
+/// Memory for a request, both of its login and of all.
+struct Reserved {
+    share: Arc<Share>,
+    own: OwnedSemaphorePermit,
+    all: OwnedSemaphorePermit,
+}
+
+impl Reserved {
+    fn new(app: &App, share: Arc<Share>, bytes: usize) -> Result<Self, Failure> {
+        let size = (bytes >> 10) as u32 + 1;
+        let take = |memory: &Arc<Semaphore>| memory.clone().try_acquire_many_owned(size);
+        let (Ok(own), Ok(all)) = (take(&share.memory), take(&app.memory)) else {
+            return Err(is_busy());
+        };
+        Ok(Self { share, own, all })
+    }
+
+    /// Has enough for so many bytes from now on.
+    fn grow(&mut self, app: &App, bytes: usize) -> Result<(), Failure> {
+        let missing = (bytes >> 10) + 1 - self.all.num_permits();
+        if missing > 0 {
+            let more = Self::new(app, self.share.clone(), (missing - 1) << 10)?;
+            self.own.merge(more.own);
+            self.all.merge(more.all);
+        }
+        Ok(())
+    }
 }
 
 /// Who sends a request.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum Login {
     Main,
     /// Can only write, and only as this cluster.
@@ -142,6 +184,7 @@ fn app(engine: Arc<Engine>, config: Config) -> io::Result<App> {
         config: Arc::new(config),
         memory: Arc::new(Semaphore::new(WRITE_MEMORY >> 10)),
         parsers: Arc::new(Semaphore::new(PARSERS)),
+        shares: Arc::default(),
     })
 }
 
@@ -341,6 +384,12 @@ async fn log_in(State(app): State<App>, request: Request) -> Result<Response, Fa
     // browsers send this with each POST. Without HTTPS they would not keep a cookie with Secure
     let origin = request.headers().get(header::ORIGIN);
     let is_https = origin.is_some_and(|origin| origin.as_bytes().starts_with(b"https://"));
+    // other sites can send only other types without asking, and could use up the tries of a user
+    let kind = request.headers().get(header::CONTENT_TYPE);
+    if !kind.is_some_and(|kind| kind.as_bytes().starts_with(b"application/json")) {
+        let message = "The type of the body has to be application/json".to_string();
+        return Err(Failure(StatusCode::UNSUPPORTED_MEDIA_TYPE, message));
+    }
     // nobody is logged in yet, so this must neither take long nor need much memory
     let reading = axum::body::to_bytes(request.into_body(), MAX_LOGIN);
     let body = tokio::time::timeout(LOGIN_TIMEOUT, reading).await;
@@ -456,22 +505,36 @@ impl From<Refused> for Failure {
 /// What is about to be written.
 struct Written {
     bytes: usize,
-    _permit: OwnedSemaphorePermit,
+    _reserved: Reserved,
 }
 
 impl App {
-    fn reserve(&self, bytes: usize) -> Result<OwnedSemaphorePermit, Failure> {
-        let size = (bytes >> 10) as u32 + 1;
-        let permit = self.memory.clone().try_acquire_many_owned(size);
-        permit.map_err(|_| is_busy())
+    fn share(&self, login: &Login) -> Arc<Share> {
+        let mut shares = self.shares.lock().unwrap();
+        // those that no request uses any more
+        shares.retain(|_, share| Arc::strong_count(share) > 1);
+        let share = shares.entry(login.clone()).or_insert_with(|| {
+            Arc::new(Share {
+                memory: Arc::new(Semaphore::new(LOGIN_MEMORY >> 10)),
+                parsers: Arc::new(Semaphore::new(PARSERS - 1)),
+            })
+        });
+        share.clone()
+    }
+
+    fn reserve(&self, login: &Login, bytes: usize) -> Result<Reserved, Failure> {
+        Reserved::new(self, self.share(login), bytes)
     }
 
     /// Reads a body, with its place in the memory that all requests share.
-    async fn read(&self, body: Body) -> Result<(Vec<u8>, OwnedSemaphorePermit), Failure> {
-        let (mut bytes, mut permit) = (vec![], self.reserve(0)?);
+    async fn read(&self, login: &Login, body: Body) -> Result<(Vec<u8>, Reserved), Failure> {
+        let (mut bytes, mut reserved) = (vec![], self.reserve(login, 0)?);
+        let start = std::time::Instant::now();
         let mut stream = body.into_data_stream();
         loop {
-            let part = tokio::time::timeout(BODY_TIMEOUT, stream.next()).await;
+            let end = start + BODY_TIME + Duration::from_secs((bytes.len() / BODY_SPEED) as u64);
+            let wait = end.saturating_duration_since(std::time::Instant::now());
+            let part = tokio::time::timeout(wait.min(BODY_TIMEOUT), stream.next()).await;
             let part = part.map_err(|_| {
                 Failure(
                     StatusCode::REQUEST_TIMEOUT,
@@ -479,22 +542,19 @@ impl App {
                 )
             })?;
             let Some(part) = part else {
-                return Ok((bytes, permit));
+                return Ok((bytes, reserved));
             };
             let part = part.map_err(|e| bad_request(format!("The body cannot be read: {e}")))?;
             if bytes.len() + part.len() > MAX_BODY {
                 return Err(Refused::TooLarge.into());
             }
             bytes.extend_from_slice(&part);
-            let missing = (bytes.len() >> 10) + 1 - permit.num_permits();
-            if missing > 0 {
-                permit.merge(self.reserve((missing - 1) << 10)?);
-            }
+            reserved.grow(self, bytes.len())?;
         }
     }
 
-    /// Reads and parses a body, on a thread that no other request needs. The permit is for the
-    /// memory of the result.
+    /// Reads and parses a body, on a thread that no other request needs. Also returns the memory
+    /// that is reserved for the result.
     async fn parse<T: Send + 'static>(
         &self,
         login: &Login,
@@ -506,20 +566,20 @@ impl App {
             let message = "This cluster has written too much today. Send it again later";
             return Err(Failure(StatusCode::TOO_MANY_REQUESTS, message.into()));
         }
-        let (body, permit) = self.read(body).await?;
+        let (body, reserved) = self.read(login, body).await?;
+        let own = reserved.share.parsers.clone().acquire_owned().await;
         let parser = self.parsers.clone().acquire_owned().await;
-        let parser = parser.expect("it is never closed");
         // it goes on without the client, so it has to hold the permits
         let parsing = tokio::task::spawn_blocking(move || {
-            let _held = (permit, parser);
+            let _held = (reserved, own, parser);
             parse(body)
         });
         let parsed = parsing
             .await
             .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let (value, bytes) = parsed?;
-        let _permit = self.reserve(bytes)?;
-        Ok((value, Written { bytes, _permit }))
+        let _reserved = self.reserve(login, bytes)?;
+        Ok((value, Written { bytes, _reserved }))
     }
 }
 
@@ -577,12 +637,17 @@ async fn write(
     data: Data,
     written: Written,
 ) -> Result<Kept, Failure> {
-    let result = app.engine.write(clean_name(org), data).await;
-    let kept = result.map_err(|e| Failure(StatusCode::SERVICE_UNAVAILABLE, e))?;
-    if let Some((quotas, cluster)) = app.quotas.as_ref().zip(login.cluster()) {
-        quotas.add(cluster, written.bytes);
-    }
-    Ok(kept)
+    let (app, login, org) = (app.clone(), login.clone(), clean_name(org));
+    // it goes on without the client, so that hanging up does not get around the quota
+    let writing = tokio::spawn(async move {
+        let kept = app.engine.write(org, data).await?;
+        if let Some((quotas, cluster)) = app.quotas.as_ref().zip(login.cluster()) {
+            quotas.add(cluster, written.bytes);
+        }
+        Ok(kept)
+    });
+    let result = writing.await.unwrap_or_else(|e| Err(e.to_string()));
+    result.map_err(|e| Failure(StatusCode::SERVICE_UNAVAILABLE, e))
 }
 
 #[derive(Deserialize)]
@@ -1060,7 +1125,9 @@ mod tests {
     }
 
     fn log_in_from(origin: &str, password: &str) -> (axum::http::request::Builder, String) {
-        let request = axum::http::Request::post("/auth/login").header(header::ORIGIN, origin);
+        let request = axum::http::Request::post("/auth/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ORIGIN, origin);
         (
             request,
             format!(r#"{{"name":"u","password":"{password}"}}"#),
@@ -1119,6 +1186,16 @@ mod tests {
             let status = try_from(&format!("10.1.1.{n}, 10.0.0.1"), "x").await;
             assert_eq!(status, StatusCode::UNAUTHORIZED);
         }
+        // what a form of another site can send does not count either
+        for _ in 0..20 {
+            let request = axum::http::Request::post("/auth/login")
+                .header(header::CONTENT_TYPE, "text/plain")
+                .header("x-real-ip", "10.0.0.2");
+            let status = send(&app, request, &log_in_from("http://a", "x").1)
+                .await
+                .status();
+            assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        }
         let blocked = StatusCode::TOO_MANY_REQUESTS;
         assert_eq!(try_from("10.0.0.1", "p").await, blocked);
         assert_eq!(try_from("10.0.0.2", "p").await, StatusCode::OK);
@@ -1135,9 +1212,10 @@ mod tests {
     async fn a_cluster_can_use_up_only_its_own_quota() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::for_test(dir.path());
-        std::fs::write(dir.path().join("clusters"), "berlin:b\nparis:p\n").unwrap();
+        std::fs::write(dir.path().join("clusters"), "berlin:b\nparis:p\nrome:r\n").unwrap();
         config.clusters_file = Some(dir.path().join("clusters"));
         config.cluster_quota = Some(1000);
+        config.sync_delay = Duration::from_millis(300);
         let engine = Engine::open(config.clone()).await.unwrap();
         let app = app(engine, config).unwrap();
         let write = async |login: &str, body: &str| {
@@ -1154,6 +1232,11 @@ mod tests {
         for login in ["paris:p", "u:p", "u:p"] {
             assert_eq!(write(login, &long).await, StatusCode::OK);
         }
+        // a client that hangs up before the reply
+        let hung_up = tokio::time::timeout(Duration::from_millis(100), write("rome:r", &long));
+        assert!(hung_up.await.is_err());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(write("rome:r", "{}").await, used_up);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1187,11 +1270,19 @@ mod tests {
         assert_eq!(send(logs, vec![b' '; MAX_BODY]).await.0, StatusCode::OK);
         // all of it has been given back
         assert_eq!(app.memory.available_permits(), WRITE_MEMORY >> 10);
-        let held = app.reserve(WRITE_MEMORY - (8 << 10)).unwrap();
+        let size = |bytes: usize| bytes - (8 << 10);
+        let held = app.reserve(&Login::Main, size(LOGIN_MEMORY)).unwrap();
         assert_eq!(send(logs, b"{}".to_vec()).await.0, StatusCode::OK);
         let (status, _) = send(logs, vec![b' '; 1 << 20]).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        // which does not keep another login out
+        let other = Login::Cluster("a".into());
+        let held_too = app.reserve(&other, size(WRITE_MEMORY - LOGIN_MEMORY));
+        assert!(held_too.is_ok());
+        assert!(app.reserve(&other, 1 << 20).is_err());
         drop(held);
+        drop(held_too);
+        assert_eq!(app.memory.available_permits(), WRITE_MEMORY >> 10);
         assert_eq!(send(logs, vec![b' '; 1 << 20]).await.0, StatusCode::OK);
     }
 

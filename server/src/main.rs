@@ -101,7 +101,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let uploads = tokio::spawn(engine.clone().upload());
     let mut terminate = signal(SignalKind::terminate())?;
     tokio::select! {
-        result = serve::serve(listener, router) => result?,
+        result = serve::serve(listener, router, &config) => result?,
         result = maintenance => result?,
         result = uploads => result?,
         () = superseded.lost() => return Err("Another server has taken over the address on S3".into()),
