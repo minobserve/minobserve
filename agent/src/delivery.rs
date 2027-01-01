@@ -7,7 +7,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::Mutex,
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 use crate::{
@@ -18,6 +18,9 @@ use crate::{
 /// How often a batch is split to find the records that the server refuses. This is enough for
 /// two of them, and keeps a server that refuses all of them from getting many requests.
 const MAX_SEARCHES: usize = 64;
+
+/// A request that takes longer could fail if it was larger.
+const QUICK: Duration = Duration::from_secs(20);
 
 /// The name of a file that is not complete yet.
 const NEW: &str = "new";
@@ -177,10 +180,27 @@ struct Progress {
     done: usize,
 }
 
+/// The largest body that is sent at once. On the way to the server, a larger one got lost.
+struct Limit(usize);
+
+impl Limit {
+    fn failed(&mut self, size: usize) {
+        self.0 = (size / 2).max(1);
+    }
+
+    /// The link may be faster again.
+    fn worked(&mut self, time: Duration) {
+        if time < QUICK {
+            self.0 = self.0.saturating_add(self.0 / 8);
+        }
+    }
+}
+
 pub struct Delivery<'a> {
     client: &'a Client,
     refused: &'a Refused,
     progress: Mutex<Progress>,
+    limit: Mutex<Limit>,
 }
 
 impl<'a> Delivery<'a> {
@@ -189,6 +209,7 @@ impl<'a> Delivery<'a> {
             client,
             refused,
             progress: Mutex::default(),
+            limit: Mutex::new(Limit(usize::MAX)),
         }
     }
 
@@ -221,10 +242,26 @@ impl<'a> Delivery<'a> {
         searches: &mut usize,
         done: &mut usize,
     ) -> Result<(), String> {
+        let limit = self.limit.lock().unwrap().0;
+        if body.len() > limit {
+            let bytes = decompress(kind, body).map_err(|e| e.to_string())?;
+            if let Some(cut) = middle(kind, &bytes) {
+                return self.send_halves(kind, bytes.split_at(cut), searches, done);
+            }
+        }
+        let start = Instant::now();
         let (message, can_split, by_server) = match self.client.send(kind, body) {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                self.limit.lock().unwrap().worked(start.elapsed());
+                return Ok(());
+            }
             Err(Failure::Later(message)) => return Err(message),
-            Err(Failure::TooLarge { message, by_server }) => (message, true, by_server),
+            Err(Failure::TooLarge { message, by_server }) => {
+                if !by_server {
+                    self.limit.lock().unwrap().failed(body.len());
+                }
+                (message, true, by_server)
+            }
             Err(Failure::Invalid(message)) => {
                 *searches += 1;
                 (message, *searches <= MAX_SEARCHES, true)
@@ -233,18 +270,27 @@ impl<'a> Delivery<'a> {
         let failed = |e: io::Error| format!("{message} (and then: {e})");
         let bytes = decompress(kind, body).map_err(failed)?;
         if can_split && let Some(cut) = middle(kind, &bytes) {
-            let (first, second) = bytes.split_at(cut);
-            for part in [first, second] {
-                let (body, before) = (compress(kind, part).map_err(failed)?, *done);
-                self.send_parts(kind, &body, searches, done)?;
-                *done = before + part.len();
-            }
-            return Ok(());
+            return self.send_halves(kind, bytes.split_at(cut), searches, done);
         }
         if !by_server {
             return Err(format!("Not even one record can pass: {message}"));
         }
         self.refused.keep(kind, body, &message).map_err(failed)
+    }
+
+    fn send_halves(
+        &self,
+        kind: Kind,
+        (first, second): (&[u8], &[u8]),
+        searches: &mut usize,
+        done: &mut usize,
+    ) -> Result<(), String> {
+        for part in [first, second] {
+            let (body, before) = (compress(kind, part).map_err(|e| e.to_string())?, *done);
+            self.send_parts(kind, &body, searches, done)?;
+            *done = before + part.len();
+        }
+        Ok(())
     }
 }
 
@@ -417,6 +463,33 @@ mod tests {
                 fs::remove_dir_all(&refused.dir).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn the_size_that_worked_is_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let refused = Refused::new(dir.path().join("refused"), 1 << 20);
+        let tries = Arc::new(AtomicUsize::new(0));
+        let count = tries.clone();
+        let (client, received) = serve(move |body| match body.len() > 20_000 {
+            true => {
+                count.fetch_add(1, Ordering::Relaxed);
+                (413, "<html>too large</html>".into())
+            }
+            false => reply(200),
+        });
+        let delivery = Delivery::new(&client, &refused);
+        for _ in 0..20 {
+            delivery.send(&logs(&lines(10_000))).unwrap();
+        }
+        let all = lines(10_000).concat().repeat(20);
+        assert_eq!(received.lock().unwrap().concat(), all.as_bytes());
+        // at first a few, and later only when a larger one could work again; else 7 per batch
+        let tries = tries.load(Ordering::Relaxed);
+        assert!((3..60).contains(&tries), "{tries}");
+        let mut limit = Limit(1000);
+        limit.worked(QUICK);
+        assert_eq!(limit.0, 1000);
     }
 
     #[test]

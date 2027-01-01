@@ -88,9 +88,33 @@ fn is_path_part(name: &str) -> bool {
     !name.contains(['/', '?', '#', '%']) && !matches!(name, "." | "..")
 }
 
+/// The address for messages, which others can read, without a login or a query that may be secret.
+pub fn public_url(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    // also if the login has a slash, which makes the address invalid
+    let rest = rest.rsplit_once('@').map_or(rest, |(_, rest)| rest);
+    match scheme {
+        "" => rest.to_string(),
+        _ => format!("{scheme}://{rest}"),
+    }
+}
+
+/// The host and port of a valid address.
+pub fn host(url: &str) -> String {
+    let uri = url.parse::<Uri>().ok();
+    let authority = uri.as_ref().and_then(Uri::authority);
+    let authority = authority.map_or("", |authority| authority.as_str());
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    host.to_string()
+}
+
 fn check_url(name: &str, url: &str) -> Result<(), String> {
     is_address(url).then_some(()).ok_or(format!(
-        "{name}={url} has to be an address like https://example.com:5080"
+        "{name}={} has to be an address like https://example.com:5080",
+        public_url(url)
     ))
 }
 
@@ -101,7 +125,7 @@ impl Config {
         let org = var("MINOBSERVE_ORG").unwrap_or("default".into());
         check_url("MINOBSERVE_URL", &server)?;
         if server.contains(['?', '#']) {
-            return Err(format!("MINOBSERVE_URL={server} cannot have a ? or #"));
+            return Err("MINOBSERVE_URL cannot have a ? or #".into());
         }
         let config = Self {
             url: format!("{}/api/{org}", server.trim_end_matches('/')),
@@ -132,6 +156,7 @@ impl Config {
         let address = format!("{}/{}/_json", config.url, config.stream);
         if !is_address(&address) {
             let names = "MINOBSERVE_URL, _ORG and _STREAM";
+            let address = public_url(&address);
             return Err(format!("{names} give no valid address: {address}"));
         }
         for target in &config.scrape {
@@ -186,6 +211,32 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn messages_have_no_passwords() {
+        for (url, public, name) in [
+            ("http://a:80/m", "http://a:80/m", "a:80"),
+            ("http://u:secret@a:80/m?key=secret", "http://a:80/m", "a:80"),
+            (
+                "https://u:se@cret@[::1]/m/x#secret",
+                "https://[::1]/m/x",
+                "",
+            ),
+            ("http://u:se/cret@a/m", "http://a/m", ""),
+            ("u:secret@a", "a", ""),
+            ("http://a/m?url=http://u:secret@b", "http://a/m", "a"),
+        ] {
+            assert_eq!(public_url(url), public);
+            if !name.is_empty() {
+                assert_eq!(host(url), name);
+            }
+        }
+        let error = check_url("X", "http://u:secret@a:x").unwrap_err();
+        assert!(
+            !error.contains("secret") && error.contains("X=http://a:x"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn only_addresses_of_servers_are_urls() {
