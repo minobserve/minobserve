@@ -20,14 +20,28 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    env:
+      VERSION: 0.9.4
+      SHA256: bbb821cd0a04d712d80a667724b86139373fdf534e51cdbf158ece6d90613267
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with: { persist-credentials: false }
-      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal -c rustfmt,clippy -t wasm32-unknown-unknown
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal -c rustfmt,clippy,llvm-tools -t wasm32-unknown-unknown
       - run: cargo fmt --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo clippy --locked -p minobserve-server --features s3 -- -D warnings
-      - run: cargo test --locked --workspace
+      - run: |
+          name=cargo-llvm-cov-x86_64-unknown-linux-musl.tar.gz
+          curl -fsSLO "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v$VERSION/$name"
+          echo "$SHA256  $name" | sha256sum -c
+          mkdir "$RUNNER_TEMP/bin"
+          tar xzf "$name" -C "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
+      # runs all tests, as cargo test does
+      - run: cargo llvm-cov --locked --workspace --lcov --output-path "$RUNNER_TEMP/lcov.info"
+      - run: ./coverage.py test && ./coverage.py "$RUNNER_TEMP/lcov.info" badges | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: badges, path: badges, retention-days: 7 }
       - run: cargo fmt --check && cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings && cargo test --locked
         working-directory: web
 
@@ -59,6 +73,28 @@ jobs:
           unzip -q verus.zip -d "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/verus-x86-linux" >>"$GITHUB_PATH"
       - run: ./verify.sh
+
+  # the images in the README, on a branch of their own
+  badges:
+    needs: [test, proofs]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # a release must not wait for an image
+    continue-on-error: true
+    permissions: { contents: write }
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: badges, path: badges }
+      - env:
+          TOKEN: ${{ github.token }}
+        working-directory: badges
+        run: |
+          git init -q -b badges
+          git add tests.svg proofs.svg
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -qm "Coverage of $GITHUB_SHA"
+          git push -qf "https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY" badges
 
   # known vulnerabilities, licences, and where packages come from
   dependencies:
