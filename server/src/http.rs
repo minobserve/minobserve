@@ -333,15 +333,10 @@ impl App {
         let decoded = String::from_utf8(decoded).unwrap_or_default();
         let (user, password) = decoded.split_once(':').ok_or_else(please_log_in)?;
         let address = self.address(headers, request.extensions());
-        if user == self.config.user {
-            return self.main_login(address, user, password);
-        }
         let login = self.cluster_login(user, password);
         let login = login.or_else(|| self.gateway_login(user, password, headers));
-        login.ok_or_else(|| {
-            self.attempts.report(address, user);
-            please_log_in()
-        })
+        // every other name gets the same replies, so that nobody can find out the right one
+        login.map_or_else(|| self.main_login(address, user, password), Ok)
     }
 }
 
@@ -417,20 +412,24 @@ async fn log_out(State(app): State<App>, headers: HeaderMap) -> Response {
     ([(header::SET_COOKIE, cookie)], status).into_response()
 }
 
+/// The reason is only in the log, since this needs no login.
+fn write_status(is_ok: bool) -> Json<Value> {
+    Json(json!({ "status": if is_ok { "ok" } else { "writes fail" } }))
+}
+
 /// Whether the server runs. While writes fail, it still does, and a restart would not help.
 async fn health(State(app): State<App>) -> Json<Value> {
-    // the reason is only in the log, since this needs no login
-    let is_ok = app.engine.write_error().is_none();
-    Json(json!({ "status": if is_ok { "ok" } else { "writes fail" } }))
+    write_status(app.engine.write_error().is_none())
 }
 
 /// Whether the last write has worked.
 async fn ready(State(app): State<App>) -> Response {
-    let status = match app.engine.write_error() {
-        Some(_) => StatusCode::SERVICE_UNAVAILABLE,
-        None => StatusCode::OK,
+    let is_ok = app.engine.write_error().is_none();
+    let status = match is_ok {
+        true => StatusCode::OK,
+        false => StatusCode::SERVICE_UNAVAILABLE,
     };
-    (status, health(State(app)).await).into_response()
+    (status, write_status(is_ok)).into_response()
 }
 
 /// Keeps the UI out of the frames of other sites, and browsers from guessing types.
@@ -502,10 +501,9 @@ impl From<Refused> for Failure {
     }
 }
 
-/// What is about to be written.
-struct Written {
-    bytes: usize,
-    _reserved: Reserved,
+fn has_no_quota() -> Failure {
+    let message = "This cluster has written too much today. Send it again later";
+    Failure(StatusCode::TOO_MANY_REQUESTS, message.into())
 }
 
 impl App {
@@ -560,11 +558,10 @@ impl App {
         login: &Login,
         body: Body,
         parse: impl FnOnce(Vec<u8>) -> Result<(T, usize), Refused> + Send + 'static,
-    ) -> Result<(T, Written), Failure> {
+    ) -> Result<(T, Reserved), Failure> {
         let quota = self.quotas.as_ref().zip(login.cluster());
         if quota.is_some_and(|(quotas, cluster)| quotas.is_used_up(cluster)) {
-            let message = "This cluster has written too much today. Send it again later";
-            return Err(Failure(StatusCode::TOO_MANY_REQUESTS, message.into()));
+            return Err(has_no_quota());
         }
         let (body, reserved) = self.read(login, body).await?;
         let own = reserved.share.parsers.clone().acquire_owned().await;
@@ -578,8 +575,7 @@ impl App {
             .await
             .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let (value, bytes) = parsed?;
-        let _reserved = self.reserve(login, bytes)?;
-        Ok((value, Written { bytes, _reserved }))
+        Ok((value, self.reserve(login, bytes)?))
     }
 }
 
@@ -595,13 +591,13 @@ async fn write_logs(
         let bytes = chunk.bytes;
         Ok(((chunk, failed), bytes))
     };
-    let ((chunk, failed), written) = app.parse(&login, body, parse).await?;
+    let ((chunk, failed), reserved) = app.parse(&login, body, parse).await?;
     let stream = clean_name(&stream);
     let count = chunk.rows.len();
     let status = json!([{ "name": stream, "successful": count, "failed": failed }]);
     if count > 0 {
         let data = Data::Logs { stream, chunk };
-        let _: Kept = write(&app, &login, &org, data, written).await?;
+        let _: Kept = write(&app, &login, &org, data, reserved).await?;
     }
     Ok(Json(json!({ "code": 200, "status": status })))
 }
@@ -619,13 +615,20 @@ async fn write_metrics(
             Some(cluster) => metrics::set_cluster(&body, cluster)?,
             None => body,
         };
-        let chunk = metrics::parse(&body)?;
-        let bytes = chunk.bytes;
+        let chunk = match sender.cluster() {
+            Some(_) => metrics::parse_marked(&body)?,
+            None => metrics::parse(&body)?,
+        };
+        // the body stays in the memory until it is in the log
+        let bytes = chunk.bytes + body.len();
+        if bytes > MAX_CHUNK {
+            return Err(Refused::TooLarge);
+        }
         Ok(((chunk, body), bytes))
     };
-    let ((chunk, body), written) = app.parse(&login, body, parse).await?;
+    let ((chunk, body), reserved) = app.parse(&login, body, parse).await?;
     let data = Data::Metrics { chunk, body };
-    let _: Kept = write(&app, &login, &org, data, written).await?;
+    let _: Kept = write(&app, &login, &org, data, reserved).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -635,16 +638,26 @@ async fn write(
     login: &Login,
     org: &str,
     data: Data,
-    written: Written,
+    reserved: Reserved,
 ) -> Result<Kept, Failure> {
-    let (app, login, org) = (app.clone(), login.clone(), clean_name(org));
-    // it goes on without the client, so that hanging up does not get around the quota
+    let (app, org) = (app.clone(), clean_name(org));
+    let bytes = data.size();
+    // others of the cluster may have used it up since this request began
+    let quota = app.quotas.clone().zip(login.cluster().map(str::to_string));
+    if quota
+        .as_ref()
+        .is_some_and(|(quotas, cluster)| !quotas.take(cluster, bytes))
+    {
+        return Err(has_no_quota());
+    }
+    // it goes on without the client, which must not get around the limits by hanging up
     let writing = tokio::spawn(async move {
-        let kept = app.engine.write(org, data).await?;
-        if let Some((quotas, cluster)) = app.quotas.as_ref().zip(login.cluster()) {
-            quotas.add(cluster, written.bytes);
+        let result = app.engine.write(org, data).await;
+        if let Some((quotas, cluster)) = quota.filter(|_| result.is_err()) {
+            quotas.give_back(&cluster, bytes);
         }
-        Ok(kept)
+        drop(reserved);
+        result
     });
     let result = writing.await.unwrap_or_else(|e| Err(e.to_string()));
     result.map_err(|e| Failure(StatusCode::SERVICE_UNAVAILABLE, e))
@@ -782,7 +795,8 @@ async fn search(
     let search = Search::new(&logs, &request.search, request.start, request.end);
     if request.step.is_some() || request.by.is_some() {
         let step = request.step.map(|step| step.clamp(1, 1 << 30) * SECOND);
-        let counts = search.count(step, request.by.as_deref()).await?;
+        let by = request.by.as_deref().map(record::clean_field);
+        let counts = search.count(step, by.as_deref()).await?;
         let counts = counts
             .into_iter()
             .map(|((time, value), count)| json!([time, value, count]));
@@ -1199,6 +1213,22 @@ mod tests {
         let blocked = StatusCode::TOO_MANY_REQUESTS;
         assert_eq!(try_from("10.0.0.1", "p").await, blocked);
         assert_eq!(try_from("10.0.0.2", "p").await, StatusCode::OK);
+        // none of the wrong names is special
+        for (host, name) in ["u", "v", "berlin", "gateway"].iter().enumerate() {
+            for n in 0..12 {
+                let login = format!("Basic {}", BASE64_STANDARD.encode(format!("{name}:x")));
+                let request = axum::http::Request::get("/api/organizations")
+                    .header(header::AUTHORIZATION, login)
+                    .header("x-real-ip", format!("10.9.0.{host}"));
+                let status = send(&app, request, "").await.status();
+                let expected = if n < 10 {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    blocked
+                };
+                assert_eq!(status, expected, "{name} {n}");
+            }
+        }
         for (login, expected) in [("u:p", blocked), ("berlin:b", StatusCode::OK)] {
             let login = format!("Basic {}", BASE64_STANDARD.encode(login));
             let request = axum::http::Request::post("/api/o/s/_json")
@@ -1212,7 +1242,11 @@ mod tests {
     async fn a_cluster_can_use_up_only_its_own_quota() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::for_test(dir.path());
-        std::fs::write(dir.path().join("clusters"), "berlin:b\nparis:p\nrome:r\n").unwrap();
+        std::fs::write(
+            dir.path().join("clusters"),
+            "berlin:b\nparis:p\nrome:r\noslo:o\n",
+        )
+        .unwrap();
         config.clusters_file = Some(dir.path().join("clusters"));
         config.cluster_quota = Some(1000);
         config.sync_delay = Duration::from_millis(300);
@@ -1233,10 +1267,56 @@ mod tests {
             assert_eq!(write(login, &long).await, StatusCode::OK);
         }
         // a client that hangs up before the reply
+        let all = app.memory.available_permits();
         let hung_up = tokio::time::timeout(Duration::from_millis(100), write("rome:r", &long));
         assert!(hung_up.await.is_err());
+        assert!(app.memory.available_permits() < all);
         tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(app.memory.available_permits(), all);
         assert_eq!(write("rome:r", "{}").await, used_up);
+        // agents that send at the same time
+        let replies = futures::future::join_all([&long; 4].map(|long| write("oslo:o", long)));
+        let replies = replies.await;
+        assert_eq!(replies.iter().filter(|s| **s == StatusCode::OK).count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn names_work_as_the_client_spells_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::for_test(dir.path());
+        let engine = Engine::open(config.clone()).await.unwrap();
+        let app = app(engine.clone(), config).unwrap();
+        let ask = async |method: &str, uri: &str, body: &str| {
+            let login = format!("Basic {}", BASE64_STANDARD.encode("u:p"));
+            let request = axum::http::Request::builder().method(method).uri(uri);
+            let request = request.header(header::CONTENT_TYPE, "application/json");
+            let reply = send(&app, request.header(header::AUTHORIZATION, login), body).await;
+            assert_eq!(reply.status(), StatusCode::OK, "{uri} {body}");
+            let body = axum::body::to_bytes(reply.into_body(), 1 << 20).await;
+            serde_json::from_slice::<Value>(&body.unwrap()).unwrap()
+        };
+        let records = r#"[{"User.Name":"bob"},{"User.Name":"eve"},{"User.Name":"eve"}]"#;
+        ask("POST", "/api/Prod/My.App/_json", records).await;
+        for _ in 0..2 {
+            for org in ["Prod", "prod"] {
+                let uri = format!("/api/{org}/streams?type=logs");
+                assert_eq!(ask("GET", &uri, "").await["list"][0]["name"], "my_app");
+                let uri = format!("/api/{org}/_query");
+                for field in ["User.Name", "user_name"] {
+                    let query =
+                        json!({"stream": "My.App", "start": 0, "end": i64::MAX, "by": field});
+                    let counts = ask("POST", &uri, &query.to_string()).await["counts"].take();
+                    let mut counts: Vec<_> = counts.as_array().unwrap().clone();
+                    counts.sort_by_key(|count| count[2].as_i64());
+                    let values: Vec<_> = counts.iter().map(|c| (&c[1], &c[2])).collect();
+                    assert_eq!(
+                        values,
+                        [(&json!("bob"), &json!(1)), (&json!("eve"), &json!(2))]
+                    );
+                }
+            }
+            engine.flush(&mut None).await.unwrap();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

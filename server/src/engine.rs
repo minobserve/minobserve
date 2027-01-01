@@ -75,6 +75,16 @@ pub enum Data {
     },
 }
 
+impl Data {
+    /// How large the records are, before compression.
+    pub fn size(&self) -> usize {
+        match self {
+            Self::Logs { chunk, .. } => chunk.bytes,
+            Self::Metrics { chunk, .. } => chunk.bytes,
+        }
+    }
+}
+
 /// Shows that a write is safe, and where.
 #[derive(Clone, Copy)]
 #[allow(
@@ -134,6 +144,23 @@ struct Write {
     data: Data,
     record: Vec<u8>,
     reply: oneshot::Sender<std::result::Result<Kept, String>>,
+    _waiting: Waiting,
+}
+
+/// Counts the memory of a write that waits for the log, also if its client does not wait.
+struct Waiting(Arc<AtomicUsize>, usize);
+
+impl Waiting {
+    fn new(memory: &Arc<AtomicUsize>, size: usize) -> Self {
+        memory.fetch_add(size, Ordering::Relaxed);
+        Self(memory.clone(), size)
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::Relaxed);
+    }
 }
 
 enum Message {
@@ -200,7 +227,7 @@ pub struct Engine {
     metrics: RwLock<BTreeMap<String, Arc<Metrics>>>,
     sender: mpsc::Sender<Message>,
     /// The bytes of the records that are in no segment yet, with those that wait for the log.
-    memory: AtomicUsize,
+    memory: Arc<AtomicUsize>,
     wal_bytes: AtomicU64,
     /// Why the last write failed, if it did.
     write_error: Mutex<Option<String>>,
@@ -359,7 +386,7 @@ impl Engine {
             logs: RwLock::default(),
             metrics: RwLock::default(),
             sender,
-            memory: AtomicUsize::new(0),
+            memory: Arc::default(),
             wal_bytes: AtomicU64::new(0),
             write_error: Mutex::default(),
             wake: Notify::new(),
@@ -463,7 +490,8 @@ impl Engine {
             };
             let store = self.open_store(&org, &data).await?;
             if number > store.table().flushed() {
-                *self.memory.get_mut() += Self::apply(&store, data);
+                let bytes = Self::apply(&store, data);
+                self.memory.fetch_add(bytes, Ordering::Relaxed);
             }
         }
         Ok(())
@@ -540,15 +568,13 @@ impl Engine {
             data,
             record,
             reply,
+            _waiting: Waiting::new(&self.memory, size),
         };
-        // writes that wait for the log need memory too
-        self.memory.fetch_add(size, Ordering::Relaxed);
         let sent = self.sender.send(Message::Write(Box::new(write)));
         let result = match sent {
             Ok(()) => result.await.ok(),
             Err(_) => None,
         };
-        self.memory.fetch_sub(size, Ordering::Relaxed);
         result.unwrap_or(Err("The server stops".to_string()))
     }
 
@@ -692,7 +718,7 @@ impl Engine {
 
     /// Moves everything from the memory and the log to segments. After an error, `frozen` says
     /// what the next call has to finish first.
-    async fn flush(&self, frozen: &mut Option<u64>) -> Result<()> {
+    pub async fn flush(&self, frozen: &mut Option<u64>) -> Result<()> {
         if self.memory.load(Ordering::Relaxed) == 0 {
             return Ok(());
         }
@@ -903,6 +929,7 @@ impl Engine {
     }
 
     pub fn logs(&self, org: &str) -> Vec<Arc<Logs>> {
+        let org = clean_name(org);
         let logs = self.logs.read().unwrap();
         logs.values()
             .filter(|logs| logs.org == org)

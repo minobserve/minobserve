@@ -140,6 +140,17 @@ struct Limits {
     each: usize,
 }
 
+impl Limits {
+    fn new(files: u64, config: &Config) -> Self {
+        let files = files.saturating_sub(OWN_FILES).max(1) as usize;
+        let all = files.min(config.max_connections.get());
+        // behind a proxy, they all come from its address
+        let is_proxied = config.client_ip_header.is_some();
+        let each = if is_proxied { all } else { all.div_ceil(2) };
+        Self { all, each }
+    }
+}
+
 /// Says so on stderr, but not for each connection.
 #[derive(Default)]
 struct Notice(Option<Instant>);
@@ -155,12 +166,8 @@ impl Notice {
 
 /// Runs for as long as the server.
 pub async fn serve(listener: TcpListener, router: Router, config: &Config) -> io::Result<()> {
-    let files = max_files()?.saturating_sub(OWN_FILES);
-    let all = files.min(config.max_connections).max(16) as usize;
-    // behind a proxy, they all come from its address
-    let is_proxied = config.client_ip_header.is_some();
-    let each = if is_proxied { all } else { all / 2 };
-    serve_with(listener, router, Limits { all, each }, HEAD_TIMEOUT).await
+    let limits = Limits::new(max_files()?, config);
+    serve_with(listener, router, limits, HEAD_TIMEOUT).await
 }
 
 async fn serve_with(
@@ -224,6 +231,24 @@ mod tests {
         let mut reply = String::new();
         stream.read_to_string(&mut reply).await?;
         Ok(reply)
+    }
+
+    #[test]
+    fn there_are_never_more_connections_than_set() {
+        let mut config = Config::for_test(std::path::Path::new(""));
+        let limits = |config: &Config, files| {
+            let Limits { all, each } = Limits::new(files, config);
+            (all, each)
+        };
+        assert_eq!(limits(&config, 1 << 20), (1024, 512));
+        assert_eq!(limits(&config, OWN_FILES + 10), (10, 5));
+        assert_eq!(limits(&config, 10), (1, 1));
+        for (max, each) in [(1, 1), (3, 2), (8, 4)] {
+            config.max_connections = max.try_into().unwrap();
+            assert_eq!(limits(&config, 1 << 20), (max, each));
+        }
+        config.client_ip_header = Some(axum::http::HeaderName::from_static("x-real-ip"));
+        assert_eq!(limits(&config, 1 << 20), (8, 8));
     }
 
     #[tokio::test(flavor = "multi_thread")]

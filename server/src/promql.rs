@@ -153,8 +153,9 @@ fn collect<'a>(expr: &'a Expr, times: &[i64], needed: &mut Needed<'a>) -> Result
     Ok(())
 }
 
-/// How many characters and words there are that can nest an expression.
-fn count_operators(query: &str) -> usize {
+/// How many characters and words there are that can nest an expression. In Prometheus, strings with
+/// backticks are raw, so that `\` escapes nothing.
+fn count_operators(query: &str, has_raw: bool) -> usize {
     let (mut count, mut quote, mut is_escaped, mut in_comment) = (0, None, false, false);
     let mut words = String::new();
     for c in query.chars() {
@@ -162,7 +163,7 @@ fn count_operators(query: &str) -> usize {
             in_comment = c != '\n' && c != '\r';
         } else if let Some(end) = quote {
             quote = (is_escaped || c != end).then_some(end);
-            is_escaped = c == '\\' && !is_escaped;
+            is_escaped = c == '\\' && !is_escaped && !(has_raw && end == '`');
         } else {
             in_comment = c == '#';
             quote = matches!(c, '"' | '\'' | '`').then_some(c);
@@ -180,7 +181,9 @@ fn count_operators(query: &str) -> usize {
 
 /// Refuses what could be nested so deep that the stack has no room for it.
 fn parse(query: &str) -> Result<Expr> {
-    if count_operators(query) > MAX_OPERATORS {
+    // the parser does not read backticks like Prometheus, which another version may change
+    let counts = [false, true].map(|has_raw| count_operators(query, has_raw));
+    if counts[0].max(counts[1]) > MAX_OPERATORS {
         return Err(format!(
             "The query has more than {MAX_OPERATORS} operators and brackets"
         ));
@@ -1199,6 +1202,8 @@ mod tests {
                 format!("a{}", "[1m:1m]".repeat(n)),
                 format!("# \"\n{}1{}", "(".repeat(n), ")".repeat(n)),
                 format!("a{{b=\"\\\\\"}}{}", "+1".repeat(n)),
+                format!("a{{b=`\\`}}+{}1{}", "(".repeat(n - 1), ")".repeat(n - 1)),
+                format!("a{{b=`\\`\"`}}+{}1{}", "(".repeat(n - 1), ")".repeat(n - 1)),
             ]
         };
         let check = async |text: String| query(None, &text, &[0]).await;

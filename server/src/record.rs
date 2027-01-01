@@ -237,6 +237,8 @@ fn read(json: &str) -> Option<Map<String, Value>> {
     let mut left = MAX_VALUES;
     let entries = entries.into_iter().map(|(name, value)| {
         let (json, count) = (value.get(), count_values(value.get()));
+        // a single value needs no more memory than its text, and can be a label or the time
+        let count = if count == 1 { 0 } else { count };
         if count <= left
             && let Ok(value) = serde_json::from_str(json)
         {
@@ -704,6 +706,17 @@ mod tests {
             serde_json::from_str(record[MORE].as_str().unwrap()).unwrap();
         assert_eq!(more.len(), 2000);
         assert_eq!(more["f2999"], 2999);
+        // what comes after a large value is still found
+        let body = format!(
+            r#"{{"a":[0{}],"node":"n1","_timestamp":1700000000}}"#,
+            ",0".repeat(9998)
+        );
+        let (chunk, _) = parse(body.as_bytes(), 0, None).unwrap();
+        let record: Map<String, Value> = serde_json::from_str(&chunk.rows[0].1).unwrap();
+        assert_eq!(
+            (chunk.rows[0].0, &record["node"]),
+            (1_700_000_000_000_000, &"n1".into())
+        );
         // even the names alone would need much memory
         let fields: Vec<String> = (0..20_000).map(|n| format!(r#""f{n}":{n}"#)).collect();
         let body = format!("{{{}}}", fields.join(","));
