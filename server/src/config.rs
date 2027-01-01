@@ -44,6 +44,9 @@ pub struct Config {
     /// The same logins without a file.
     pub clusters: Option<String>,
     pub gateway: Option<Gateway>,
+    /// Where a proxy in front of the server puts the address of the client.
+    pub client_ip_header: Option<HeaderName>,
+    pub max_connections: u64,
     /// How long a write waits for others to share its fsync.
     pub sync_delay: Duration,
     /// How much may be only in memory and the log before it is written to files.
@@ -109,6 +112,10 @@ impl Config {
         let sync_delay = if log_on_s3 { 1000 } else { 50 };
         let max_disk: u64 = number("MINOBSERVE_MAX_DISK_MB", 0)?;
         let user = required("MINOBSERVE_USER")?;
+        let client_ip_header = var("MINOBSERVE_CLIENT_IP_HEADER").map(|name| {
+            let header = name.parse();
+            header.map_err(|_| format!("MINOBSERVE_CLIENT_IP_HEADER={name} is not a header"))
+        });
         if var("MINOBSERVE_CLUSTERS").is_some() && var("MINOBSERVE_CLUSTERS_FILE").is_some() {
             return Err("Only one of MINOBSERVE_CLUSTERS and _CLUSTERS_FILE can be set".into());
         }
@@ -122,6 +129,8 @@ impl Config {
                 .unwrap_or("./data/".into())
                 .into(),
             gateway: gateway(&user)?,
+            client_ip_header: client_ip_header.transpose()?,
+            max_connections: number("MINOBSERVE_MAX_CONNECTIONS", 1024)?,
             user,
             password: required("MINOBSERVE_PASSWORD")?,
             clusters_file: var("MINOBSERVE_CLUSTERS_FILE").map(PathBuf::from),
@@ -148,6 +157,8 @@ impl Config {
             clusters_file: None,
             clusters: None,
             gateway: None,
+            client_ip_header: None,
+            max_connections: 1024,
             sync_delay: Duration::ZERO,
             memory_limit: 16 << 20,
             flush_interval: Duration::from_secs(600),

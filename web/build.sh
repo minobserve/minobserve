@@ -12,6 +12,9 @@ if [ "$(wasm-bindgen --version 2>/dev/null)" != "wasm-bindgen $version" ]; then
   exit 1
 fi
 
+# the UI links to the source of exactly this version
+commit=$(git rev-parse HEAD 2>/dev/null || true)
+[ -z "$commit" ] || export MINOBSERVE_SOURCE=${MINOBSERVE_SOURCE:-https://github.com/minobserve/minobserve/tree/$commit}
 cargo build --locked --release --target wasm32-unknown-unknown
 rm -rf "$dist"
 mkdir -p "$dist/assets"

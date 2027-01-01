@@ -16,6 +16,7 @@
 use leptos::{ev::SubmitEvent, prelude::*, task::spawn_local};
 
 use crate::{
+    SourceLink,
     api::{self, Error},
     check_login,
     state::state,
@@ -38,7 +39,7 @@ pub fn LoginPage() -> impl IntoView {
             is_waiting.set(false);
             match reply {
                 Ok(()) => check_login(state),
-                Err(Error::LoggedOut) => problem.set(Some("Wrong email or password".into())),
+                Err(Error::LoggedOut) => problem.set(Some("Wrong name or password".into())),
                 Err(Error::Message(message)) => problem.set(Some(message)),
             }
         });
@@ -46,13 +47,14 @@ pub fn LoginPage() -> impl IntoView {
     view! {
         <form class="login center" on:submit=submit>
             <h1>"minobserve"</h1>
-            <label>"Email" <input type="text" name="username" autocomplete="username" required bind:value=name /></label>
+            <label>"User name" <input type="text" name="username" autocomplete="username" required bind:value=name /></label>
             <label>
                 "Password"
                 <input type="password" name="password" autocomplete="current-password" required bind:value=password />
             </label>
             <button class="primary" disabled=is_waiting>"Log in"</button>
             {move || problem.get().map(|text| view! { <p class="problem" role="alert">{text}</p> })}
+            <SourceLink />
         </form>
     }
 }

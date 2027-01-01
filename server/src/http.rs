@@ -16,42 +16,61 @@
 //! The HTTP API, whose addresses for writing are those of OpenObserve.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io,
-    sync::Arc,
+    net::{IpAddr, Ipv4Addr},
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use axum::{
     Extension, Form, Json, Router,
-    body::{Body, Bytes},
+    body::Body,
     extract::{DefaultBodyLimit, Path, Query, RawQuery, Request, State},
-    http::{HeaderMap, StatusCode, Uri, header},
+    http::{Extensions, HeaderMap, HeaderValue, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use base64::{Engine as _, prelude::BASE64_STANDARD};
+use futures::StreamExt;
 use hmac::{Hmac, Mac};
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::Sha256;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower_http::decompression::RequestDecompressionLayer;
 
 use crate::{
     clusters::{self, Clusters},
     config::{Config, GATEWAY},
     engine::{Data, Engine, Kept, clean_name, now},
+    logins::{Attempts, Ended},
     metrics::{self, Labels, Metrics, Summary},
     promql::{self, Output, Series},
-    record::{self, TIME},
+    record::{self, MAX_CHUNK, Refused, TIME},
     search::Search,
+    serve::Peer,
 };
 
 const SECOND: i64 = 1_000_000;
 const COOKIE: &str = "edge_session";
 const SESSION_SECONDS: i64 = 7 * 86_400;
+const MAX_LOGIN: usize = 4096;
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BODY: usize = 32 << 20;
+/// Enough for the largest request, as its body and then as records.
+const WRITE_MEMORY: usize = MAX_BODY + MAX_CHUNK + (2 << 10);
+/// How much of it the requests of one login can have, so that none keeps the others out.
+const LOGIN_MEMORY: usize = MAX_CHUNK + (2 << 10);
+/// One login cannot have them all.
+const PARSERS: usize = 2;
+/// How long a client can send nothing in the middle of a request.
+const BODY_TIMEOUT: Duration = Duration::from_secs(30);
+/// The time for a body, and a second more for each so many bytes of it.
+const BODY_TIME: Duration = Duration::from_secs(60);
+const BODY_SPEED: usize = 16 << 10;
 const MAX_ROWS: usize = 100_000;
 
 #[derive(RustEmbed)]
@@ -64,10 +83,52 @@ struct App {
     engine: Arc<Engine>,
     config: Arc<Config>,
     clusters: Option<Arc<Clusters>>,
+    attempts: Arc<Attempts>,
+    ended: Arc<Ended>,
+    /// The KB that requests to write can still have in the memory.
+    memory: Arc<Semaphore>,
+    /// How many of them can be parsed at once.
+    parsers: Arc<Semaphore>,
+    shares: Arc<Mutex<HashMap<Login, Arc<Share>>>>,
+}
+
+/// What the requests of one login can have at most.
+struct Share {
+    memory: Arc<Semaphore>,
+    parsers: Arc<Semaphore>,
+}
+
+/// Memory for a request, both of its login and of all.
+struct Reserved {
+    share: Arc<Share>,
+    own: OwnedSemaphorePermit,
+    all: OwnedSemaphorePermit,
+}
+
+impl Reserved {
+    fn new(app: &App, share: Arc<Share>, bytes: usize) -> Result<Self, Failure> {
+        let size = (bytes >> 10) as u32 + 1;
+        let take = |memory: &Arc<Semaphore>| memory.clone().try_acquire_many_owned(size);
+        let (Ok(own), Ok(all)) = (take(&share.memory), take(&app.memory)) else {
+            return Err(is_busy());
+        };
+        Ok(Self { share, own, all })
+    }
+
+    /// Has enough for so many bytes from now on.
+    fn grow(&mut self, app: &App, bytes: usize) -> Result<(), Failure> {
+        let missing = (bytes >> 10) + 1 - self.all.num_permits();
+        if missing > 0 {
+            let more = Self::new(app, self.share.clone(), (missing - 1) << 10)?;
+            self.own.merge(more.own);
+            self.all.merge(more.all);
+        }
+        Ok(())
+    }
 }
 
 /// Who sends a request.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum Login {
     Main,
     /// Can only write, and only as this cluster.
@@ -83,6 +144,7 @@ impl Login {
     }
 }
 
+#[derive(Debug)]
 struct Failure(StatusCode, String);
 
 impl IntoResponse for Failure {
@@ -105,6 +167,10 @@ fn bad_request(message: impl Into<String>) -> Failure {
 type Reply = Result<Json<Value>, Failure>;
 
 pub fn router(engine: Arc<Engine>, config: Config) -> io::Result<Router> {
+    Ok(routes(app(engine, config)?))
+}
+
+fn app(engine: Arc<Engine>, config: Config) -> io::Result<App> {
     let clusters = match (&config.clusters_file, &config.clusters) {
         (Some(path), _) => Some(Clusters::open(path.clone(), &config.user)?),
         (None, Some(text)) => {
@@ -113,11 +179,19 @@ pub fn router(engine: Arc<Engine>, config: Config) -> io::Result<Router> {
         }
         (None, None) => None,
     };
-    let app = App {
+    Ok(App {
         engine,
         clusters: clusters.map(Arc::new),
+        attempts: Arc::default(),
+        ended: Arc::new(Ended::open(config.data_dir.join("ended_sessions"))?),
         config: Arc::new(config),
-    };
+        memory: Arc::new(Semaphore::new(WRITE_MEMORY >> 10)),
+        parsers: Arc::new(Semaphore::new(PARSERS)),
+        shares: Arc::default(),
+    })
+}
+
+fn routes(app: App) -> Router {
     let prometheus = Router::new()
         .route("/query", get(query).post(query_form))
         .route("/query_range", get(query_range).post(query_range_form))
@@ -140,19 +214,17 @@ pub fn router(engine: Arc<Engine>, config: Config) -> io::Result<Router> {
         .route("/{org}/prometheus/api/v1/write", post(write_metrics))
         .layer(middleware::from_fn_with_state(app.clone(), main_or_cluster));
     let api = read.merge(write).layer(DefaultBodyLimit::max(MAX_BODY));
-    let router = Router::new()
+    Router::new()
         .nest("/api", api)
         .route("/auth/login", post(log_in))
         .route("/config/logout", get(log_out))
-        .route(
-            "/healthz",
-            get(|| async { Json(json!({ "status": "ok" })) }),
-        )
+        .route("/healthz", get(health))
+        .route("/writez", get(ready))
         .route("/", get(|| async { Redirect::temporary("web/") }))
         .route("/web", get(|| async { Redirect::temporary("web/") }))
         .fallback(get(asset))
-        .with_state(app);
-    Ok(router)
+        .layer(middleware::map_response(protect))
+        .with_state(app)
 }
 
 impl App {
@@ -174,13 +246,39 @@ impl App {
         self.is_same(&format!("{user}\0{password}"), &right)
     }
 
-    fn login(&self, user: &str, password: &str) -> Option<Login> {
-        if self.is_main(user, password) {
-            return Some(Login::Main);
-        }
+    /// The logins that can only write. They work however many others fail, so that nobody can
+    /// keep agents out.
+    fn cluster_login(&self, user: &str, password: &str) -> Option<Login> {
         let right = self.clusters.as_ref()?.password(user)?;
         self.is_same(password, &right)
             .then(|| Login::Cluster(user.to_string()))
+    }
+
+    fn main_login(&self, address: IpAddr, user: &str, password: &str) -> Result<Login, Failure> {
+        if self.attempts.is_blocked(address) {
+            self.attempts.report(address, user);
+            let message = "Too many wrong passwords. Try again in a minute".to_string();
+            return Err(Failure(StatusCode::TOO_MANY_REQUESTS, message));
+        }
+        if self.is_main(user, password) {
+            return Ok(Login::Main);
+        }
+        self.attempts.failed(address);
+        self.attempts.report(address, user);
+        let message = "The name or password is wrong".to_string();
+        Err(Failure(StatusCode::UNAUTHORIZED, message))
+    }
+
+    /// The address of the client, as far as it is known.
+    fn address(&self, headers: &HeaderMap, extensions: &Extensions) -> IpAddr {
+        let header = self.config.client_ip_header.as_ref();
+        let named = header.and_then(|name| {
+            // a client can send some of its own, but the proxy adds the last one
+            let last = headers.get_all(name).iter().next_back()?.to_str().ok()?;
+            last.rsplit(',').next()?.trim().parse().ok()
+        });
+        let peer = extensions.get().map(|Peer(address)| *address);
+        named.or(peer).unwrap_or(Ipv4Addr::UNSPECIFIED.into())
     }
 
     /// The cluster that a gateway names, if this is the login of the gateway.
@@ -199,63 +297,83 @@ impl App {
     }
 
     fn session(&self) -> String {
-        let end = (now() / SECOND + SESSION_SECONDS).to_string();
-        let signature = self.signature(&end).finalize().into_bytes();
-        format!("{end}.{}", BASE64_STANDARD.encode(signature))
+        let end = now() / SECOND + SESSION_SECONDS;
+        let text = format!("{end}.{}", uuid::Uuid::new_v4().simple());
+        let signature = self.signature(&text).finalize().into_bytes();
+        format!("{text}.{}", BASE64_STANDARD.encode(signature))
     }
 
-    fn is_session(&self, session: &str) -> bool {
-        let Some((end, signature)) = session.split_once('.') else {
-            return false;
+    /// The end and the ID of a session that is valid.
+    fn check_session<'a>(&self, session: &'a str) -> Option<(i64, &'a str)> {
+        let (text, signature) = session.rsplit_once('.')?;
+        let signature = BASE64_STANDARD.decode(signature).ok()?;
+        self.signature(text).verify_slice(&signature).ok()?;
+        let (end, id) = text.split_once('.')?;
+        let end = end.parse().ok()?;
+        (end > now() / SECOND && !self.ended.contains(id)).then_some((end, id))
+    }
+
+    fn sessions<'a>(&self, headers: &'a HeaderMap) -> impl Iterator<Item = (i64, &'a str)> {
+        let cookies = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+        cookies
+            .unwrap_or_default()
+            .split("; ")
+            .filter_map(|cookie| {
+                let value = cookie.strip_prefix(COOKIE)?.strip_prefix('=')?;
+                self.check_session(value)
+            })
+    }
+
+    fn find_login(&self, request: &Request) -> Result<Login, Failure> {
+        let headers = request.headers();
+        let basic = headers.get(header::AUTHORIZATION);
+        let basic = basic.and_then(|value| value.to_str().ok()?.strip_prefix("Basic "));
+        let Some(basic) = basic else {
+            let session = self.sessions(headers).next();
+            return session.map(|_| Login::Main).ok_or_else(please_log_in);
         };
-        let is_signed = BASE64_STANDARD
-            .decode(signature)
-            .is_ok_and(|signature| self.signature(end).verify_slice(&signature).is_ok());
-        is_signed && end.parse().is_ok_and(|end: i64| end > now() / SECOND)
-    }
-
-    fn find_login(&self, headers: &HeaderMap) -> Option<Login> {
-        let text = |name| headers.get(name).and_then(|value| value.to_str().ok());
-        if let Some(basic) = text(header::AUTHORIZATION).and_then(|t| t.strip_prefix("Basic ")) {
-            let decoded = BASE64_STANDARD.decode(basic).unwrap_or_default();
-            let decoded = String::from_utf8(decoded).unwrap_or_default();
-            let (user, password) = decoded.split_once(':')?;
-            return self
-                .login(user, password)
-                .or_else(|| self.gateway_login(user, password, headers));
+        let decoded = BASE64_STANDARD.decode(basic).unwrap_or_default();
+        let decoded = String::from_utf8(decoded).unwrap_or_default();
+        let (user, password) = decoded.split_once(':').ok_or_else(please_log_in)?;
+        let address = self.address(headers, request.extensions());
+        if user == self.config.user {
+            return self.main_login(address, user, password);
         }
-        let mut cookies = text(header::COOKIE).unwrap_or_default().split("; ");
-        let is_session = cookies.any(|cookie| {
-            let value = cookie
-                .strip_prefix(COOKIE)
-                .and_then(|rest| rest.strip_prefix('='));
-            value.is_some_and(|value| self.is_session(value))
-        });
-        is_session.then_some(Login::Main)
+        let login = self.cluster_login(user, password);
+        let login = login.or_else(|| self.gateway_login(user, password, headers));
+        login.ok_or_else(|| {
+            self.attempts.report(address, user);
+            please_log_in()
+        })
     }
 }
 
-async fn main_only(State(app): State<App>, request: Request, next: Next) -> Response {
-    match app.find_login(request.headers()) {
-        Some(Login::Main) => next.run(request).await,
-        Some(Login::Cluster(_)) => {
+async fn main_only(
+    State(app): State<App>,
+    request: Request,
+    next: Next,
+) -> Result<Response, Failure> {
+    match app.find_login(&request)? {
+        Login::Main => Ok(next.run(request).await),
+        Login::Cluster(_) => {
             let message = "The login of a cluster can only write".to_string();
-            Failure(StatusCode::FORBIDDEN, message).into_response()
+            Err(Failure(StatusCode::FORBIDDEN, message))
         }
-        None => please_log_in(),
     }
 }
 
-async fn main_or_cluster(State(app): State<App>, mut request: Request, next: Next) -> Response {
-    let Some(login) = app.find_login(request.headers()) else {
-        return please_log_in();
-    };
+async fn main_or_cluster(
+    State(app): State<App>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, Failure> {
+    let login = app.find_login(&request)?;
     request.extensions_mut().insert(login);
-    next.run(request).await
+    Ok(next.run(request).await)
 }
 
-fn please_log_in() -> Response {
-    Failure(StatusCode::UNAUTHORIZED, "Please log in".into()).into_response()
+fn please_log_in() -> Failure {
+    Failure(StatusCode::UNAUTHORIZED, "Please log in".into())
 }
 
 #[derive(Deserialize)]
@@ -264,29 +382,75 @@ struct LoginForm {
     password: String,
 }
 
-async fn log_in(State(app): State<App>, Json(login): Json<LoginForm>) -> Response {
-    if !app.is_main(&login.name, &login.password) {
-        let message = "The name or password is wrong".to_string();
-        return Failure(StatusCode::UNAUTHORIZED, message).into_response();
+async fn log_in(State(app): State<App>, request: Request) -> Result<Response, Failure> {
+    let address = app.address(request.headers(), request.extensions());
+    // browsers send this with each POST. Without HTTPS they would not keep a cookie with Secure
+    let origin = request.headers().get(header::ORIGIN);
+    let is_https = origin.is_some_and(|origin| origin.as_bytes().starts_with(b"https://"));
+    // other sites can send only other types without asking, and could use up the tries of a user
+    let kind = request.headers().get(header::CONTENT_TYPE);
+    if !kind.is_some_and(|kind| kind.as_bytes().starts_with(b"application/json")) {
+        let message = "The type of the body has to be application/json".to_string();
+        return Err(Failure(StatusCode::UNSUPPORTED_MEDIA_TYPE, message));
     }
+    // nobody is logged in yet, so this must neither take long nor need much memory
+    let reading = axum::body::to_bytes(request.into_body(), MAX_LOGIN);
+    let body = tokio::time::timeout(LOGIN_TIMEOUT, reading).await;
+    let body = body.map_err(|e| Failure(StatusCode::REQUEST_TIMEOUT, e.to_string()))?;
+    let body = body.map_err(|e| bad_request(e.to_string()))?;
+    let login: LoginForm = serde_json::from_slice(&body).map_err(|e| bad_request(e.to_string()))?;
+    app.main_login(address, &login.name, &login.password)?;
     let cookie = format!(
-        "{COOKIE}={}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_SECONDS}",
-        app.session()
+        "{COOKIE}={}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_SECONDS}{}",
+        app.session(),
+        if is_https { "; Secure" } else { "" }
     );
-    (
-        [(header::SET_COOKIE, cookie)],
-        Json(json!({ "status": true })),
-    )
-        .into_response()
+    let status = Json(json!({ "status": true }));
+    Ok(([(header::SET_COOKIE, cookie)], status).into_response())
 }
 
-async fn log_out() -> Response {
+async fn log_out(State(app): State<App>, headers: HeaderMap) -> Response {
+    for (end, id) in app.sessions(&headers) {
+        if let Err(error) = app.ended.add(id, end, now() / SECOND) {
+            eprintln!("A session that has ended would work again after a restart: {error}");
+        }
+    }
     let cookie = format!("{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
-    (
-        [(header::SET_COOKIE, cookie)],
-        Json(json!({ "status": true })),
-    )
-        .into_response()
+    let status = Json(json!({ "status": true }));
+    ([(header::SET_COOKIE, cookie)], status).into_response()
+}
+
+/// Whether the server runs. While writes fail, it still does, and a restart would not help.
+async fn health(State(app): State<App>) -> Json<Value> {
+    // the reason is only in the log, since this needs no login
+    let is_ok = app.engine.write_error().is_none();
+    Json(json!({ "status": if is_ok { "ok" } else { "writes fail" } }))
+}
+
+/// Whether the last write has worked.
+async fn ready(State(app): State<App>) -> Response {
+    let status = match app.engine.write_error() {
+        Some(_) => StatusCode::SERVICE_UNAVAILABLE,
+        None => StatusCode::OK,
+    };
+    (status, health(State(app)).await).into_response()
+}
+
+/// Keeps the UI out of the frames of other sites, and browsers from guessing types.
+async fn protect(mut response: Response) -> Response {
+    for (name, value) in [
+        (header::X_FRAME_OPTIONS, "DENY"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::REFERRER_POLICY, "same-origin"),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'",
+        ),
+    ] {
+        let value = HeaderValue::from_static(value);
+        response.headers_mut().insert(name, value);
+    }
+    response
 }
 
 async fn asset(uri: Uri) -> Response {
@@ -324,14 +488,105 @@ async fn organizations(State(app): State<App>) -> Json<Value> {
     Json(json!({ "data": orgs }))
 }
 
+fn is_busy() -> Failure {
+    let message = "Too many records at once. Send them again later".to_string();
+    Failure(StatusCode::SERVICE_UNAVAILABLE, message)
+}
+
+impl From<Refused> for Failure {
+    fn from(refused: Refused) -> Self {
+        match refused {
+            Refused::Invalid(message) => bad_request(message),
+            Refused::TooLarge => {
+                let message = "The request is too large. Send fewer records at once".to_string();
+                Self(StatusCode::PAYLOAD_TOO_LARGE, message)
+            }
+        }
+    }
+}
+
+impl App {
+    fn share(&self, login: &Login) -> Arc<Share> {
+        let mut shares = self.shares.lock().unwrap();
+        // those that no request uses any more
+        shares.retain(|_, share| Arc::strong_count(share) > 1);
+        let share = shares.entry(login.clone()).or_insert_with(|| {
+            Arc::new(Share {
+                memory: Arc::new(Semaphore::new(LOGIN_MEMORY >> 10)),
+                parsers: Arc::new(Semaphore::new(PARSERS - 1)),
+            })
+        });
+        share.clone()
+    }
+
+    fn reserve(&self, login: &Login, bytes: usize) -> Result<Reserved, Failure> {
+        Reserved::new(self, self.share(login), bytes)
+    }
+
+    /// Reads a body, with its place in the memory that all requests share.
+    async fn read(&self, login: &Login, body: Body) -> Result<(Vec<u8>, Reserved), Failure> {
+        let (mut bytes, mut reserved) = (vec![], self.reserve(login, 0)?);
+        let start = std::time::Instant::now();
+        let mut stream = body.into_data_stream();
+        loop {
+            let end = start + BODY_TIME + Duration::from_secs((bytes.len() / BODY_SPEED) as u64);
+            let wait = end.saturating_duration_since(std::time::Instant::now());
+            let part = tokio::time::timeout(wait.min(BODY_TIMEOUT), stream.next()).await;
+            let part = part.map_err(|_| {
+                Failure(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "The body is not complete".into(),
+                )
+            })?;
+            let Some(part) = part else {
+                return Ok((bytes, reserved));
+            };
+            let part = part.map_err(|e| bad_request(format!("The body cannot be read: {e}")))?;
+            if bytes.len() + part.len() > MAX_BODY {
+                return Err(Refused::TooLarge.into());
+            }
+            bytes.extend_from_slice(&part);
+            reserved.grow(self, bytes.len())?;
+        }
+    }
+
+    /// Reads and parses a body, on a thread that no other request needs. Also returns the memory
+    /// that is reserved for the result.
+    async fn parse<T: Send + 'static>(
+        &self,
+        login: &Login,
+        body: Body,
+        parse: impl FnOnce(Vec<u8>) -> Result<(T, usize), Refused> + Send + 'static,
+    ) -> Result<(T, Reserved), Failure> {
+        let (body, reserved) = self.read(login, body).await?;
+        let own = reserved.share.parsers.clone().acquire_owned().await;
+        let parser = self.parsers.clone().acquire_owned().await;
+        // it goes on without the client, so it has to hold the permits
+        let parsing = tokio::task::spawn_blocking(move || {
+            let _held = (reserved, own, parser);
+            parse(body)
+        });
+        let parsed = parsing
+            .await
+            .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let (value, bytes) = parsed?;
+        Ok((value, self.reserve(login, bytes)?))
+    }
+}
+
 async fn write_logs(
     State(app): State<App>,
     Extension(login): Extension<Login>,
     Path((org, stream)): Path<(String, String)>,
-    body: Bytes,
+    body: Body,
 ) -> Reply {
-    let (chunk, failed) = record::parse(&body, now(), login.cluster()).map_err(bad_request)?;
-    drop(body);
+    let sender = login.clone();
+    let parse = move |body: Vec<u8>| {
+        let (chunk, failed) = record::parse(&body, now(), sender.cluster())?;
+        let bytes = chunk.bytes;
+        Ok(((chunk, failed), bytes))
+    };
+    let ((chunk, failed), _reserved) = app.parse(&login, body, parse).await?;
     let stream = clean_name(&stream);
     let count = chunk.rows.len();
     let status = json!([{ "name": stream, "successful": count, "failed": failed }]);
@@ -346,14 +601,20 @@ async fn write_metrics(
     State(app): State<App>,
     Extension(login): Extension<Login>,
     Path(org): Path<String>,
-    body: Bytes,
+    body: Body,
 ) -> Result<StatusCode, Failure> {
-    // the log keeps the body, so that a restart finds the name of the cluster too
-    let body = match login.cluster() {
-        Some(cluster) => metrics::set_cluster(&body, cluster).map_err(bad_request)?,
-        None => body.to_vec(),
+    let sender = login.clone();
+    let parse = move |body: Vec<u8>| {
+        // the log keeps the body, so that a restart finds the name of the cluster too
+        let body = match sender.cluster() {
+            Some(cluster) => metrics::set_cluster(&body, cluster)?,
+            None => body,
+        };
+        let chunk = metrics::parse(&body)?;
+        let bytes = chunk.bytes;
+        Ok(((chunk, body), bytes))
     };
-    let chunk = metrics::parse(&body).map_err(bad_request)?;
+    let ((chunk, body), _reserved) = app.parse(&login, body, parse).await?;
     let _: Kept = write(&app, &org, Data::Metrics { chunk, body }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -829,6 +1090,142 @@ mod tests {
         let form = br#"{"name":"berlin","password":"b"}"#.to_vec();
         let status = send("POST", "/auth/login", "berlin:b", form).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    async fn send(app: &App, request: axum::http::request::Builder, body: &str) -> Response {
+        let request = request.body(Body::from(body.to_string())).unwrap();
+        routes(app.clone()).oneshot(request).await.unwrap()
+    }
+
+    fn log_in_from(origin: &str, password: &str) -> (axum::http::request::Builder, String) {
+        let request = axum::http::Request::post("/auth/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ORIGIN, origin);
+        (
+            request,
+            format!(r#"{{"name":"u","password":"{password}"}}"#),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_ends_with_the_logout() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::for_test(dir.path());
+        let engine = Engine::open(config.clone()).await.unwrap();
+        let app1 = app(engine.clone(), config.clone()).unwrap();
+        let cookie = async |origin: &str| {
+            let (request, body) = log_in_from(origin, "p");
+            let reply = send(&app1, request, &body).await;
+            assert_eq!(reply.status(), StatusCode::OK);
+            assert_eq!(reply.headers()[header::X_FRAME_OPTIONS], "DENY");
+            let cookie = reply.headers()[header::SET_COOKIE].to_str().unwrap();
+            cookie.to_string()
+        };
+        let (first, second) = (cookie("https://a").await, cookie("http://a").await);
+        assert!(first.ends_with("; Secure") && !second.contains("Secure"));
+        let get = async |app: &App, uri: &str, cookie: &str| {
+            let cookie = cookie.split(';').next().unwrap();
+            let request = axum::http::Request::get(uri).header(header::COOKIE, cookie);
+            send(app, request, "").await.status()
+        };
+        let uri = "/api/organizations";
+        assert_eq!(get(&app1, uri, &first).await, StatusCode::OK);
+        assert_eq!(get(&app1, "/config/logout", &first).await, StatusCode::OK);
+        // also after a restart
+        for app in [&app1, &app(engine, config).unwrap()] {
+            assert_eq!(get(app, uri, &first).await, StatusCode::UNAUTHORIZED);
+            assert_eq!(get(app, uri, &second).await, StatusCode::OK);
+        }
+        let changed = second.replacen('=', "=9", 1);
+        assert_eq!(get(&app1, uri, &changed).await, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wrong_passwords_do_not_keep_agents_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::for_test(dir.path());
+        std::fs::write(dir.path().join("clusters"), "berlin:b\n").unwrap();
+        config.clusters_file = Some(dir.path().join("clusters"));
+        config.client_ip_header = Some(HeaderName::from_static("x-real-ip"));
+        let engine = Engine::open(config.clone()).await.unwrap();
+        let app = app(engine, config).unwrap();
+        let try_from = async |addresses: &str, password: &str| {
+            let (request, body) = log_in_from("http://a", password);
+            let request = request.header("x-real-ip", addresses);
+            send(&app, request, &body).await.status()
+        };
+        for n in 0..10 {
+            // what the client adds itself does not count
+            let status = try_from(&format!("10.1.1.{n}, 10.0.0.1"), "x").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        // what a form of another site can send does not count either
+        for _ in 0..20 {
+            let request = axum::http::Request::post("/auth/login")
+                .header(header::CONTENT_TYPE, "text/plain")
+                .header("x-real-ip", "10.0.0.2");
+            let status = send(&app, request, &log_in_from("http://a", "x").1)
+                .await
+                .status();
+            assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        }
+        let blocked = StatusCode::TOO_MANY_REQUESTS;
+        assert_eq!(try_from("10.0.0.1", "p").await, blocked);
+        assert_eq!(try_from("10.0.0.2", "p").await, StatusCode::OK);
+        for (login, expected) in [("u:p", blocked), ("berlin:b", StatusCode::OK)] {
+            let login = format!("Basic {}", BASE64_STANDARD.encode(login));
+            let request = axum::http::Request::post("/api/o/s/_json")
+                .header(header::AUTHORIZATION, login)
+                .header("x-real-ip", "10.0.0.1");
+            assert_eq!(send(&app, request, "{}").await.status(), expected);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn requests_to_write_share_a_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::for_test(dir.path());
+        let engine = Engine::open(config.clone()).await.unwrap();
+        let app = app(engine, config).unwrap();
+        let send = async |uri: &str, body: Vec<u8>| {
+            let login = format!("Basic {}", BASE64_STANDARD.encode("u:p"));
+            let request = axum::http::Request::post(uri).header(header::AUTHORIZATION, login);
+            let request = request.body(Body::from(body)).unwrap();
+            let reply = routes(app.clone()).oneshot(request).await.unwrap();
+            let status = reply.status();
+            let body = axum::body::to_bytes(reply.into_body(), 1 << 20).await;
+            (status, String::from_utf8(body.unwrap().to_vec()).unwrap())
+        };
+        let (logs, metrics) = ("/api/o/s/_json", "/api/o/prometheus/api/v1/write");
+        // the agent has to know that this comes from the server
+        let refused = r#"{"code":413,"#;
+        for (uri, body) in [
+            (logs, vec![b' '; MAX_BODY + 1]),
+            (logs, format!("[{}{{}}]", "{},".repeat(5_000_000)).into()),
+            (metrics, vec![0; MAX_BODY + 1]),
+        ] {
+            let (status, text) = send(uri, body).await;
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+            assert!(text.starts_with(refused), "{text}");
+        }
+        assert_eq!(send(logs, b"{".to_vec()).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(send(logs, vec![b' '; MAX_BODY]).await.0, StatusCode::OK);
+        // all of it has been given back
+        assert_eq!(app.memory.available_permits(), WRITE_MEMORY >> 10);
+        let size = |bytes: usize| bytes - (8 << 10);
+        let held = app.reserve(&Login::Main, size(LOGIN_MEMORY)).unwrap();
+        assert_eq!(send(logs, b"{}".to_vec()).await.0, StatusCode::OK);
+        let (status, _) = send(logs, vec![b' '; 1 << 20]).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        // which does not keep another login out
+        let other = Login::Cluster("a".into());
+        let held_too = app.reserve(&other, size(WRITE_MEMORY - LOGIN_MEMORY));
+        assert!(held_too.is_ok());
+        assert!(app.reserve(&other, 1 << 20).is_err());
+        drop(held);
+        drop(held_too);
+        assert_eq!(app.memory.available_permits(), WRITE_MEMORY >> 10);
+        assert_eq!(send(logs, vec![b' '; 1 << 20]).await.0, StatusCode::OK);
     }
 
     #[tokio::test(flavor = "multi_thread")]

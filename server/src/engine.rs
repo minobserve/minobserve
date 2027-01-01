@@ -202,6 +202,8 @@ pub struct Engine {
     /// The bytes of the records that are in no segment yet, with those that wait for the log.
     memory: AtomicUsize,
     wal_bytes: AtomicU64,
+    /// Why the last write failed, if it did.
+    write_error: Mutex<Option<String>>,
     wake: Notify,
     upload_wake: Notify,
     /// What marks an address on S3 as belonging to this server.
@@ -317,7 +319,7 @@ impl Write {
                 chunk: record::Chunk::decode(&body)?,
             },
             METRICS => Data::Metrics {
-                chunk: metrics::parse(&body).ok()?,
+                chunk: metrics::parse_saved(&body).ok()?,
                 body: vec![],
             },
             _ => return None,
@@ -359,6 +361,7 @@ impl Engine {
             sender,
             memory: AtomicUsize::new(0),
             wal_bytes: AtomicU64::new(0),
+            write_error: Mutex::default(),
             wake: Notify::new(),
             upload_wake: Notify::new(),
             owner_id,
@@ -505,6 +508,18 @@ impl Engine {
 
     /// Returns once the data is durable. After an error the client has to send it again.
     pub async fn write(&self, org: String, data: Data) -> std::result::Result<Kept, String> {
+        let result = self.try_write(org, data).await;
+        let error = result.as_ref().err().cloned();
+        *self.write_error.lock().unwrap() = error;
+        result
+    }
+
+    /// Why the last write failed, if it did.
+    pub fn write_error(&self) -> Option<String> {
+        self.write_error.lock().unwrap().clone()
+    }
+
+    async fn try_write(&self, org: String, data: Data) -> std::result::Result<Kept, String> {
         if self.memory.load(Ordering::Relaxed) > 2 * self.config.memory_limit {
             self.wake.notify_one();
             return Err("The records so far cannot be saved to the disk fast enough".to_string());
@@ -512,7 +527,12 @@ impl Engine {
         // opened here since the thread of the log cannot wait for the disk
         let opened = self.open_store(&org, &data).await;
         opened.map_err(|e| format!("The stream cannot be opened: {e}"))?;
-        let record = Write::encode(&org, &data).map_err(|e| e.to_string())?;
+        // a large one would keep other requests waiting
+        let encoding = tokio::task::spawn_blocking(move || {
+            Write::encode(&org, &data).map(|record| (org, data, record))
+        });
+        let encoded = encoding.await.map_err(|e| e.to_string())?;
+        let (org, data, record) = encoded.map_err(|e| e.to_string())?;
         let size = record.len();
         let (reply, result) = oneshot::channel();
         let write = Write {

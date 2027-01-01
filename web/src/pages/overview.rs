@@ -101,7 +101,7 @@ pub fn Overview() -> impl IntoView {
         sum
     });
     let of_streams = |list: Option<Vec<Stream>>, get: fn(&Stream) -> f64| {
-        list.map(|list| list.iter().map(get).sum::<f64>())
+        list.map(|list| list.iter().map(get).sum::<f64>() + 0.0)
     };
     let is_counted = move || counts.with(|counts| !counts.is_empty());
     let tile = move |level: Level| {

@@ -31,13 +31,16 @@ use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result, datatypes::Schema};
 use promql_parser::label::Matchers;
-use prost::Message;
+use prost::{
+    Message,
+    encoding::{DecodeContext, WireType, decode_key, decode_varint, message, skip_field},
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     clusters::CLUSTER,
     files::Files,
-    record::TIME,
+    record::{MAX_CHUNK, Refused, TIME},
     table::{Change, Info, Segment, Segments, Table, merged_info},
 };
 
@@ -48,8 +51,16 @@ const ROWS: usize = 256;
 /// A query that needs more would use up the memory.
 const MAX_QUERY_SAMPLES: usize = 10_000_000;
 
+/// What a series or description needs beside its texts and samples.
+const ENTRY: usize = 100;
+/// The size of a request after decompression, and of one series in it.
+const MAX_SIZE: usize = 32 << 20;
+const MAX_PART: usize = 4 << 20;
+const MAX_LABELS: usize = 1000;
+
 /// The messages of the Prometheus remote write protocol.
 mod proto {
+    #[cfg(test)]
     #[derive(Clone, PartialEq, prost::Message)]
     pub struct WriteRequest {
         #[prost(message, repeated, tag = "1")]
@@ -110,81 +121,188 @@ pub struct Description {
 pub struct Chunk {
     series: Vec<((String, String), Vec<Sample>)>,
     descriptions: Vec<(String, Description)>,
+    /// About what it needs in the memory.
+    pub bytes: usize,
 }
 
-fn decode(body: &[u8]) -> std::result::Result<proto::WriteRequest, String> {
-    let size = snap::raw::decompress_len(body).map_err(|e| e.to_string())?;
-    if size > 256 << 20 {
-        return Err("The request is too large".to_string());
+fn decompress(body: &[u8], max_size: usize) -> std::result::Result<Vec<u8>, Refused> {
+    let invalid = |e| Refused::Invalid(format!("The body is not compressed with snappy: {e}"));
+    if snap::raw::decompress_len(body).map_err(invalid)? > max_size {
+        return Err(Refused::TooLarge);
     }
-    let bytes = snap::raw::Decoder::new()
+    snap::raw::Decoder::new()
         .decompress_vec(body)
-        .map_err(|e| format!("The body is not compressed with snappy: {e}"))?;
-    proto::WriteRequest::decode(&*bytes)
-        .map_err(|e| format!("The body is no remote write request: {e}"))
+        .map_err(invalid)
+}
+
+/// A part of a `WriteRequest`, which are read one by one since all together need much memory.
+enum Part {
+    Series(proto::TimeSeries),
+    Metadata(proto::Metadata),
+}
+
+/// Refuses a series with too many labels before they take memory and time.
+fn check_labels(mut series: &[u8]) -> std::result::Result<(), Refused> {
+    let invalid = |_| Refused::Invalid("The body is no remote write request".to_string());
+    let mut count = 0;
+    while !series.is_empty() {
+        let (tag, wire_type) = decode_key(&mut series).map_err(invalid)?;
+        count += usize::from(tag == 1);
+        if count > MAX_LABELS {
+            let message = format!("A series has more than {MAX_LABELS} labels");
+            return Err(Refused::Invalid(message));
+        }
+        skip_field(wire_type, tag, &mut series, DecodeContext::default()).map_err(invalid)?;
+    }
+    Ok(())
+}
+
+fn each_part(
+    mut bytes: &[u8],
+    max_part: usize,
+    mut add: impl FnMut(Part) -> std::result::Result<(), Refused>,
+) -> std::result::Result<(), Refused> {
+    let invalid = |e: prost::DecodeError| {
+        Refused::Invalid(format!("The body is no remote write request: {e}"))
+    };
+    while !bytes.is_empty() {
+        let (tag, wire_type) = decode_key(&mut bytes).map_err(invalid)?;
+        if !matches!(tag, 1 | 3) || wire_type != WireType::LengthDelimited {
+            skip_field(wire_type, tag, &mut bytes, DecodeContext::default()).map_err(invalid)?;
+            continue;
+        }
+        let length = decode_varint(&mut bytes).map_err(invalid)?;
+        let (part, rest) = usize::try_from(length)
+            .ok()
+            .and_then(|length| bytes.split_at_checked(length))
+            .ok_or_else(|| Refused::Invalid("The body ends too early".to_string()))?;
+        bytes = rest;
+        if part.len() > max_part {
+            return Err(Refused::TooLarge);
+        }
+        // the log has what was accepted, maybe by an older version
+        if tag == 1 && max_part < usize::MAX {
+            check_labels(part)?;
+        }
+        add(match tag {
+            1 => Part::Series(proto::TimeSeries::decode(part).map_err(invalid)?),
+            _ => Part::Metadata(proto::Metadata::decode(part).map_err(invalid)?),
+        })?;
+    }
+    Ok(())
 }
 
 /// Marks the series of a remote write request as those of a cluster. What a series had there gets
 /// another name, as Prometheus does it.
-pub fn set_cluster(body: &[u8], cluster: &str) -> std::result::Result<Vec<u8>, String> {
-    let mut request = decode(body)?;
-    for series in &mut request.timeseries {
-        let has = |labels: &[proto::Label], name: &str| labels.iter().any(|l| l.name == name);
-        let mut other = format!("exported_{CLUSTER}");
-        while has(&series.labels, &other) {
-            other.insert_str(0, "exported_");
+pub fn set_cluster(body: &[u8], cluster: &str) -> std::result::Result<Vec<u8>, Refused> {
+    let bytes = decompress(body, MAX_SIZE)?;
+    let mut out = Vec::with_capacity(bytes.len());
+    each_part(&bytes, MAX_PART, |part| {
+        match part {
+            Part::Series(mut series) => {
+                mark(&mut series, cluster);
+                message::encode(1, &series, &mut out);
+            }
+            Part::Metadata(metadata) => message::encode(3, &metadata, &mut out),
         }
-        let own = series.labels.iter_mut().filter(|l| l.name == CLUSTER);
-        own.for_each(|label| label.name.clone_from(&other));
-        series.labels.push(proto::Label {
-            name: CLUSTER.to_string(),
-            value: cluster.to_string(),
-        });
-        // the protocol wants them sorted
-        series.labels.sort_by(|a, b| a.name.cmp(&b.name));
-    }
+        match out.len() > MAX_CHUNK {
+            true => Err(Refused::TooLarge),
+            false => Ok(()),
+        }
+    })?;
     snap::raw::Encoder::new()
-        .compress_vec(&request.encode_to_vec())
-        .map_err(|e| e.to_string())
+        .compress_vec(&out)
+        .map_err(|e| Refused::Invalid(e.to_string()))
+}
+
+fn mark(series: &mut proto::TimeSeries, cluster: &str) {
+    let has = |labels: &[proto::Label], name: &str| labels.iter().any(|l| l.name == name);
+    let mut other = format!("exported_{CLUSTER}");
+    while has(&series.labels, &other) {
+        other.insert_str(0, "exported_");
+    }
+    // names are unique in the protocol, and a copy of the new name for each could take much memory
+    let own = series.labels.iter().rposition(|l| l.name == CLUSTER);
+    let own = own.map(|index| std::mem::take(&mut series.labels[index].value));
+    series.labels.retain(|l| l.name != CLUSTER);
+    series
+        .labels
+        .extend(own.map(|value| proto::Label { name: other, value }));
+    series.labels.push(proto::Label {
+        name: CLUSTER.to_string(),
+        value: cluster.to_string(),
+    });
+    // the protocol wants them sorted
+    series.labels.sort_by(|a, b| a.name.cmp(&b.name));
 }
 
 /// Reads the body of a remote write request.
-pub fn parse(body: &[u8]) -> std::result::Result<Chunk, String> {
-    let request = decode(body)?;
+pub fn parse(body: &[u8]) -> std::result::Result<Chunk, Refused> {
+    // a cluster's name makes it larger than what the client sent
+    parse_within(body, MAX_CHUNK, MAX_PART + 1024)
+}
+
+/// Reads what the log has, which was accepted and so must never be refused.
+pub fn parse_saved(body: &[u8]) -> std::result::Result<Chunk, Refused> {
+    parse_within(body, usize::MAX, usize::MAX)
+}
+
+fn parse_within(body: &[u8], max: usize, max_part: usize) -> std::result::Result<Chunk, Refused> {
+    let bytes = decompress(body, max)?;
     let mut chunk = Chunk::default();
-    for series in request.timeseries {
+    each_part(&bytes, max_part, |part| {
+        chunk.add(part);
+        match chunk.bytes > max {
+            true => Err(Refused::TooLarge),
+            false => Ok(()),
+        }
+    })?;
+    Ok(chunk)
+}
+
+const KINDS: [&str; 8] = [
+    "Unknown",
+    "Counter",
+    "Gauge",
+    "Histogram",
+    "GaugeHistogram",
+    "Summary",
+    "Info",
+    "StateSet",
+];
+
+impl Chunk {
+    fn add(&mut self, part: Part) {
+        match part {
+            Part::Series(series) => self.add_series(series),
+            Part::Metadata(metadata) => {
+                let kind = KINDS.get(metadata.kind as usize).unwrap_or(&"Unknown");
+                let description = Description {
+                    kind: kind.to_string(),
+                    help: metadata.help,
+                };
+                self.bytes += ENTRY + metadata.name.len() + description.help.len();
+                self.descriptions.push((metadata.name, description));
+            }
+        }
+    }
+
+    fn add_series(&mut self, series: proto::TimeSeries) {
         let labels = series.labels.into_iter();
         let mut labels: Labels = labels
             .filter(|label| !label.value.is_empty())
             .map(|label| (label.name, label.value))
             .collect();
         let Some(name) = labels.remove("__name__") else {
-            continue;
+            return;
         };
         let samples = series.samples.into_iter();
         let samples = samples.map(|sample| (sample.timestamp.saturating_mul(1000), sample.value));
+        let samples: Vec<Sample> = samples.collect();
         let labels = serde_json::to_string(&labels).unwrap_or_default();
-        chunk.series.push(((name, labels), samples.collect()));
+        self.bytes += ENTRY + name.len() + labels.len() + size_of_val(&*samples);
+        self.series.push(((name, labels), samples));
     }
-    let kinds = [
-        "Unknown",
-        "Counter",
-        "Gauge",
-        "Histogram",
-        "GaugeHistogram",
-        "Summary",
-        "Info",
-        "StateSet",
-    ];
-    for metadata in request.metadata {
-        let kind = kinds.get(metadata.kind as usize).unwrap_or(&"Unknown");
-        let description = Description {
-            kind: kind.to_string(),
-            help: metadata.help,
-        };
-        chunk.descriptions.push((metadata.name, description));
-    }
-    Ok(chunk)
 }
 
 type Series = HashMap<(String, String), Vec<Sample>>;
@@ -199,7 +317,7 @@ fn add(series: &mut Series, key: (String, String), samples: Vec<Sample>) -> usiz
         }
         Entry::Vacant(entry) => {
             let (name, labels) = entry.key();
-            let size = size + name.len() + labels.len() + 100;
+            let size = size + name.len() + labels.len() + ENTRY;
             entry.insert(samples);
             size
         }
@@ -670,6 +788,7 @@ impl Chunk {
         Self {
             series: vec![((name.to_string(), "{}".to_string()), samples.collect())],
             descriptions: vec![],
+            bytes: 0,
         }
     }
 }
@@ -698,4 +817,74 @@ pub fn encode_for_test(chunk: &Chunk) -> Vec<u8> {
     };
     let mut encoder = snap::raw::Encoder::new();
     encoder.compress_vec(&request.encode_to_vec()).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compress(bytes: &[u8]) -> Vec<u8> {
+        snap::raw::Encoder::new().compress_vec(bytes).unwrap()
+    }
+
+    #[test]
+    fn small_requests_cannot_need_much_memory() {
+        let is_refused = |bytes: &[u8]| {
+            let body = compress(bytes);
+            let marked = set_cluster(&body, "berlin").and_then(|body| parse(&body));
+            for result in [parse(&body), marked] {
+                match result {
+                    Err(Refused::TooLarge) => {}
+                    Err(Refused::Invalid(message)) => panic!("{message}"),
+                    Ok(_) => return false,
+                }
+            }
+            true
+        };
+        // many short series, and one with many empty labels
+        let series = b"\x0a\x0f\x0a\x0d\x0a\x08__name__\x12\x01a";
+        assert!(!is_refused(&series.repeat(1000)));
+        assert!(is_refused(&series.repeat(1 << 20)));
+        let mut large = vec![0x0a, 0x80, 0x80, 0x80, 0x04];
+        large.extend(b"\x0a\x00".repeat(4 << 20));
+        assert!(is_refused(&large));
+        // what was accepted before there were limits can still be read
+        let saved = parse_saved(&compress(&series.repeat(1 << 20))).unwrap();
+        assert_eq!(saved.series.len(), 1 << 20);
+        for bytes in [&b"\x0a\x05\x0a"[..], b"\x0a", b"\x0a\xff"] {
+            assert!(matches!(parse(&compress(bytes)), Err(Refused::Invalid(_))));
+        }
+    }
+
+    #[test]
+    fn many_labels_cannot_need_much_memory() {
+        let label = |name: String| proto::Label {
+            name,
+            value: "v".into(),
+        };
+        let body = |labels: Vec<proto::Label>| {
+            let request = proto::WriteRequest {
+                timeseries: vec![proto::TimeSeries {
+                    labels,
+                    samples: vec![],
+                }],
+                metadata: vec![],
+            };
+            let request = prost::Message::encode_to_vec(&request);
+            snap::raw::Encoder::new().compress_vec(&request).unwrap()
+        };
+        // both the length of the new name and the number of labels are up to the client
+        let names = (1..MAX_LABELS / 2).map(|n| format!("{}{CLUSTER}", "exported_".repeat(n)));
+        let own = vec![label(CLUSTER.into()); MAX_LABELS / 2];
+        let sent = body(names.map(label).chain(own).collect());
+        let marked = set_cluster(&sent, "berlin").unwrap();
+        let length = |body: &[u8]| snap::raw::decompress_len(body).unwrap();
+        assert!(length(&marked) < length(&sent) + 10_000);
+
+        let empty = body(vec![proto::Label::default(); 1_000_000]);
+        for refused in [set_cluster(&empty, "berlin").err(), parse(&empty).err()] {
+            assert!(matches!(refused, Some(Refused::Invalid(_))));
+        }
+        assert!(parse_saved(&empty).is_ok());
+    }
 }

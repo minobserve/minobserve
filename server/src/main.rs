@@ -22,6 +22,7 @@ mod engine;
 mod files;
 mod http;
 mod index;
+mod logins;
 mod logs;
 mod metrics;
 mod promql;
@@ -29,6 +30,7 @@ mod record;
 mod remote;
 mod remote_log;
 mod search;
+mod serve;
 mod summary;
 mod table;
 mod words;
@@ -69,13 +71,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(THREADS)
         .max_blocking_threads(4 * THREADS)
         .thread_keep_alive(Duration::from_secs(1))
         .enable_all()
-        .build()?
-        .block_on(run())
+        .build()?;
+    let result = runtime.block_on(run());
+    // does not wait for requests that are still being parsed
+    runtime.shutdown_background();
+    result
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
@@ -95,7 +100,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let uploads = tokio::spawn(engine.clone().upload());
     let mut terminate = signal(SignalKind::terminate())?;
     tokio::select! {
-        result = axum::serve(listener, router) => result?,
+        result = serve::serve(listener, router, &config) => result?,
         result = maintenance => result?,
         result = uploads => result?,
         () = superseded.lost() => return Err("Another server has taken over the address on S3".into()),
