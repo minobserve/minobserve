@@ -104,7 +104,10 @@ class Program:
             return False
 
     def fill_disk(self):
-        self.full_since, self.full_until = time.time() - 1.5, float("inf")
+        # with little time since it was full before, what waited then is still only in the memory
+        if time.time() > self.full_until + 1.5:
+            self.full_since = time.time() - 1.5
+        self.full_until = float("inf")
         for size in (1 << 20, 4096, 1):
             try:
                 with open(self.dir + "/filler", "ab", buffering=0) as filler:
