@@ -333,15 +333,10 @@ impl App {
         let decoded = String::from_utf8(decoded).unwrap_or_default();
         let (user, password) = decoded.split_once(':').ok_or_else(please_log_in)?;
         let address = self.address(headers, request.extensions());
-        if user == self.config.user {
-            return self.main_login(address, user, password);
-        }
         let login = self.cluster_login(user, password);
         let login = login.or_else(|| self.gateway_login(user, password, headers));
-        login.ok_or_else(|| {
-            self.attempts.report(address, user);
-            please_log_in()
-        })
+        // every other name gets the same replies, so that nobody can find out the right one
+        login.map_or_else(|| self.main_login(address, user, password), Ok)
     }
 }
 
@@ -627,8 +622,15 @@ async fn write_metrics(
             Some(cluster) => metrics::set_cluster(&body, cluster)?,
             None => body,
         };
-        let chunk = metrics::parse(&body)?;
-        let bytes = chunk.bytes;
+        let chunk = match sender.cluster() {
+            Some(_) => metrics::parse_marked(&body)?,
+            None => metrics::parse(&body)?,
+        };
+        // the body stays in the memory until it is in the log
+        let bytes = chunk.bytes + body.len();
+        if bytes > MAX_CHUNK {
+            return Err(Refused::TooLarge);
+        }
         Ok(((chunk, body), bytes))
     };
     let ((chunk, body), written) = app.parse(&login, body, parse).await?;
@@ -1215,6 +1217,22 @@ mod tests {
         let blocked = StatusCode::TOO_MANY_REQUESTS;
         assert_eq!(try_from("10.0.0.1", "p").await, blocked);
         assert_eq!(try_from("10.0.0.2", "p").await, StatusCode::OK);
+        // none of the wrong names is special
+        for (host, name) in ["u", "v", "berlin", "gateway"].iter().enumerate() {
+            for n in 0..12 {
+                let login = format!("Basic {}", BASE64_STANDARD.encode(format!("{name}:x")));
+                let request = axum::http::Request::get("/api/organizations")
+                    .header(header::AUTHORIZATION, login)
+                    .header("x-real-ip", format!("10.9.0.{host}"));
+                let status = send(&app, request, "").await.status();
+                let expected = if n < 10 {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    blocked
+                };
+                assert_eq!(status, expected, "{name} {n}");
+            }
+        }
         for (login, expected) in [("u:p", blocked), ("berlin:b", StatusCode::OK)] {
             let login = format!("Basic {}", BASE64_STANDARD.encode(login));
             let request = axum::http::Request::post("/api/o/s/_json")
