@@ -19,10 +19,7 @@ use ureq::{
     tls::{Certificate, ClientCert, PemItem, PrivateKey, RootCerts, TlsConfig, parse_pem},
 };
 
-use crate::{
-    buffer::{Header, Kind},
-    config::Config,
-};
+use crate::{buffer::Kind, config::Config};
 
 /// What a target may reply at most.
 const MAX_REPLY: u64 = 32 << 20;
@@ -153,10 +150,9 @@ impl Client {
         sender.agent.clone()
     }
 
-    /// Returns without an error only if the server has said that it has saved the payload.
-    pub fn send(&self, payload: &[u8]) -> Result<(), String> {
-        let (header, body) = Header::parse(payload).ok_or("The payload has no header")?;
-        let (path, encoding, content_type) = match header.kind {
+    /// Returns without an error only if the server has said that it has saved the body.
+    pub fn send(&self, kind: Kind, body: &[u8]) -> Result<(), Failure> {
+        let (path, encoding, content_type) = match kind {
             Kind::Logs => (
                 format!("{}/_json", self.config.stream),
                 "zstd",
@@ -175,18 +171,13 @@ impl Client {
         if let Some(login) = &self.login {
             request = request.header("Authorization", login);
         }
-        let mut reply = request.send(body).map_err(|e| e.to_string())?;
+        let later = |e: ureq::Error| Failure::Later(e.to_string());
+        let mut reply = request.send(body).map_err(later)?;
         let status = reply.status();
-        let text = reply
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| e.to_string())?;
-        match is_saved(header.kind, status, &text) {
+        let text = reply.body_mut().read_to_string().map_err(later)?;
+        match is_saved(kind, status, &text) {
             true => Ok(()),
-            false => {
-                let text: String = text.chars().take(200).collect();
-                Err(format!("status {status} {text}"))
-            }
+            false => Err(failure(status, &text)),
         }
     }
 
@@ -205,6 +196,33 @@ impl Client {
             .limit(MAX_REPLY)
             .lossy_utf8(true);
         body.read_to_string().map_err(|e| e.to_string())
+    }
+}
+
+/// Why a body is not saved.
+#[derive(Debug, PartialEq)]
+pub enum Failure {
+    /// The same request may work later.
+    Later(String),
+    /// Smaller requests may work.
+    TooLarge {
+        message: String,
+        /// Or by something on the way, such as a proxy.
+        by_server: bool,
+    },
+    /// The server will never take this body.
+    Invalid(String),
+}
+
+fn failure(status: StatusCode, body: &str) -> Failure {
+    let start: String = body.chars().take(200).collect();
+    let message = format!("status {status} {start}");
+    let reply: Option<Value> = serde_json::from_str(body).ok();
+    let by_server = reply.is_some_and(|reply| reply["code"] == status.as_u16());
+    match status {
+        StatusCode::PAYLOAD_TOO_LARGE => Failure::TooLarge { message, by_server },
+        StatusCode::BAD_REQUEST if by_server => Failure::Invalid(message),
+        _ => Failure::Later(message),
     }
 }
 
@@ -232,5 +250,25 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE,
             saved
         ));
+    }
+
+    #[test]
+    fn only_the_server_can_refuse_for_good() {
+        let is_later = |status, body: &str| matches!(failure(status, body), Failure::Later(_));
+        let invalid = r#"{"code":400,"message":"no"}"#;
+        assert!(!is_later(StatusCode::BAD_REQUEST, invalid));
+        for body in ["", "<html>Please log in</html>", r#"{"error":"x"}"#] {
+            assert!(is_later(StatusCode::BAD_REQUEST, body), "{body}");
+        }
+        for status in [401, 403, 404, 408, 429, 500, 503] {
+            let body = format!(r#"{{"code":{status}}}"#);
+            assert!(is_later(StatusCode::from_u16(status).unwrap(), &body));
+        }
+        for (body, expected) in [(r#"{"code":413}"#, true), ("<html>", false)] {
+            let failure = failure(StatusCode::PAYLOAD_TOO_LARGE, body);
+            assert!(
+                matches!(failure, Failure::TooLarge { by_server, .. } if by_server == expected)
+            );
+        }
     }
 }
