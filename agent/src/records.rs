@@ -14,6 +14,8 @@ pub fn now() -> i64 {
 
 /// The records of one call, before compression. The server takes 32 MB.
 const MAX_OUT: usize = 4 << 20;
+/// The server puts more fields than this together into one, which must not happen to the labels.
+const MAX_FIELDS: usize = 1000;
 
 /// Whether a container runtime wrote the file, and what its records have in common.
 pub fn file_labels(path: &Path, labels: &Labels) -> (bool, Labels) {
@@ -54,6 +56,34 @@ fn split_container(line: &[u8]) -> Option<Container<'_>> {
     })
 }
 
+/// How the server writes a name.
+fn clean_name(name: &str) -> String {
+    let chars = name.chars();
+    let chars = chars.map(|c| if c.is_alphanumeric() { c } else { '_' });
+    chars.flat_map(char::to_lowercase).collect()
+}
+
+/// Gives another name to each field that would become one of these on the server, which also joins
+/// the names of nested fields.
+fn rename(prefix: &str, record: &mut Map<String, Value>, names: &[String]) {
+    let clean = |name: &str| format!("{prefix}{}", clean_name(name));
+    let is_taken = |name: &&String| names.contains(&clean(name));
+    let taken: Vec<_> = record.keys().filter(is_taken).cloned().collect();
+    for name in taken {
+        let mut new = name.clone();
+        while names.contains(&clean(&new)) || record.contains_key(&new) {
+            new.push('_');
+        }
+        let value = record.remove(&name).unwrap_or_default();
+        record.insert(new, value);
+    }
+    for (name, value) in record {
+        if let Value::Object(nested) = value {
+            rename(&format!("{}_", clean(name)), nested, names);
+        }
+    }
+}
+
 pub fn write(
     out: &mut Vec<u8>,
     labels: &Labels,
@@ -62,20 +92,25 @@ pub fn write(
     message: &[u8],
 ) {
     let message = String::from_utf8_lossy(message);
-    let mut record = match message.trim_start().starts_with('{') {
+    let mut record: Map<String, Value> = match message.trim_start().starts_with('{') {
         true => serde_json::from_str(&message).unwrap_or_default(),
         false => Map::new(),
     };
-    if record.is_empty() {
+    // with one for the stream and one for the time
+    let count = record.len() + labels.len() + 2;
+    if record.is_empty() || count > MAX_FIELDS {
+        record.clear();
         record.insert("message".into(), Value::String(message.into_owned()));
     }
+    let mut names: Vec<_> = labels.keys().map(|name| clean_name(name)).collect();
+    names.extend(stream.map(|_| "stream".into()));
+    names.push("_timestamp".into());
+    rename("", &mut record, &names);
     let labels = labels.iter().map(|(k, v)| (k.as_str(), v.as_str()));
     let labels = labels.chain(stream.map(|stream| ("stream", stream)));
     let labels = labels.map(|(name, value)| (name, Value::from(value)));
     for (name, value) in labels.chain([("_timestamp", time)]) {
-        if let Some(own) = record.insert(name.into(), value) {
-            record.insert(format!("{name}_"), own);
-        }
+        record.insert(name.into(), value);
     }
     serde_json::to_writer(&mut *out, &record).expect("a map of JSON values can be written");
     out.push(b'\n');
@@ -188,6 +223,94 @@ mod tests {
         );
         assert_eq!((records[1]["node_"].as_i64(), records.len()), (Some(1), 2));
         assert_eq!(read("one\ntwo", true, false).0.len(), 2);
+    }
+
+    #[test]
+    fn no_spelling_replaces_a_label() {
+        let labels = Labels::from([("My_node".into(), "real".into())]);
+        for line in [
+            r#"{"My_node":1}"#,
+            r#"{"my~node":1}"#,
+            r#"{"MY-NODE":1}"#,
+            r#"{"my":{"node":1}}"#,
+            r#"{"My":{"Node":1,"Node_":2}}"#,
+        ] {
+            let mut out = vec![];
+            append(&mut out, line.as_bytes(), true, false, &labels);
+            let record: Map<String, Value> = serde_json::from_slice(&out).unwrap();
+            assert_eq!(record["My_node"], "real");
+            let nested = record.values().filter_map(Value::as_object);
+            let nested = nested.flat_map(|n| n.iter().map(|(k, v)| (format!("my_{k}"), v)));
+            let all = record.iter().map(|(name, value)| (name.clone(), value));
+            let all: Vec<_> = all.chain(nested).collect();
+            let has = |name: &str| all.iter().filter(|(n, _)| clean_name(n) == name).count();
+            assert_eq!(has("my_node"), 1, "{line}");
+            assert!(all.iter().any(|(_, value)| value.as_i64() == Some(1)));
+        }
+    }
+
+    #[test]
+    fn a_label_takes_the_place_of_no_field() {
+        for (line, renamed, value) in [
+            (r#"{"node":1,"node_":"keep"}"#, "node__", Value::from(1)),
+            (
+                r#"{"node":{"id":"a"},"node_":"keep"}"#,
+                "node__",
+                serde_json::json!({"id": "a"}),
+            ),
+            (
+                r#"{"node":{},"node_":"keep"}"#,
+                "node__",
+                Value::Object(Map::new()),
+            ),
+        ] {
+            let record = &read(line, true, false).0[0];
+            assert_eq!(record["node"], "a");
+            assert_eq!(
+                (&record["node_"], &record[renamed]),
+                (&"keep".into(), &value)
+            );
+        }
+        let labels = ["message", "message_"].map(|name| (name.to_string(), "west".to_string()));
+        let long: Map<_, _> = (0..MAX_FIELDS)
+            .map(|n| (format!("f{n}"), 1.into()))
+            .collect();
+        let long = Value::Object(long).to_string();
+        for line in ["actual log text", &long] {
+            let mut out = vec![];
+            write(
+                &mut out,
+                &labels.clone().into(),
+                1.into(),
+                None,
+                line.as_bytes(),
+            );
+            let record: Map<String, Value> = serde_json::from_slice(&out).unwrap();
+            assert_eq!(
+                (&record["message"], &record["message_"]),
+                (&"west".into(), &"west".into())
+            );
+            assert_eq!(record["message__"], line);
+        }
+        let times = r#"{"_timestamp":1,"_timestamp_":2}"#;
+        let record = &read(times, true, false).0[0];
+        assert_eq!(
+            (&record["_timestamp_"], &record["_timestamp__"]),
+            (&2.into(), &1.into())
+        );
+    }
+
+    #[test]
+    fn a_line_with_too_many_fields_stays_text() {
+        let fields: Vec<_> = (0..MAX_FIELDS).map(|n| format!("\"f{n}\":1")).collect();
+        let line = format!("{{{}}}", fields.join(","));
+        let (records, _) = read(&line, true, false);
+        assert_eq!(
+            (&records[0]["message"], &records[0]["node"]),
+            (&line.into(), &"a".into())
+        );
+        let (records, _) = read(&format!("{{{}}}", fields[..990].join(",")), true, false);
+        assert_eq!(records[0]["f989"], 1);
     }
 
     #[test]

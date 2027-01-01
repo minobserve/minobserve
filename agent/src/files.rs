@@ -12,6 +12,7 @@ use std::{
 
 use crate::{
     buffer::{Buffer, Header, Kind, Position},
+    open::open,
     records::{self, Labels},
 };
 
@@ -89,7 +90,7 @@ fn find_offset(file: &File, mut known: Vec<&Position>) -> io::Result<Option<(u64
 
 impl Log {
     fn open(path: PathBuf, known: &[Position], labels: &Labels) -> io::Result<Self> {
-        let file = File::open(&path)?;
+        let file = open(&path)?;
         let (dev, ino) = id(&file.metadata()?);
         let own = known.iter().filter(|p| (p.dev, p.ino) == (dev, ino));
         let mut found = find_offset(&file, own.collect())?;

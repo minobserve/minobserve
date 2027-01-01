@@ -13,7 +13,7 @@ agent stops reading log files until there is space again, and then goes on where
 | `MINOBSERVE_ORG` | `default` | |
 | `MINOBSERVE_CA_FILE` | public authorities | the certificates to trust instead, as PEM |
 | `MINOBSERVE_CERT_FILE`, `MINOBSERVE_KEY_FILE` | | the [certificate](#client-certificate) of the agent and its key, as PEM |
-| `MINOBSERVE_DATA_DIR` | `./data/`, in the image `/data` | the queue, which has to survive restarts |
+| `MINOBSERVE_DATA_DIR` | `./data/`, in the image `/data` | the queue, which has to survive restarts. It should be a directory of its own |
 | `MINOBSERVE_MAX_DISK_MB` | 256 | how much can wait for the server, at least 16 |
 | `MINOBSERVE_LOGS` | | log files, such as `/var/log/*.log,/srv/*/logs/*.log` |
 | `MINOBSERVE_JOURNAL` | | the root of the machine whose systemd [journal](#journal-and-syslog) is wanted, such as `/` |
@@ -41,10 +41,15 @@ the queue.
 
 - Each line is a record with the fields `message` and `file`. A line that is a JSON object gives a
   record with its fields instead. The time is when the agent has read the line.
+- The agent follows links of root and of its own user. It follows those of others only to files that
+  belong to the same user, since they could otherwise make it send any file. If it says that a user
+  "made a link to this file of another user", put the real path of the file in `MINOBSERVE_LOGS`.
+- Labels of the agent win. If a JSON line has a field of the same name, also with other punctuation or
+  capitals, this field gets a `_` at its end.
+  A JSON line with about 1000 fields or more stays text in `message`.
 - Below a `pods` directory, as in `/var/log/pods/*/*/*.log`, the agent reads the format of
   container runtimes. The records get the time of the line and the fields `namespace`, `pod`,
   `container` and `stream`. Lines that the runtime has split are joined.
-- If a field of a line has the name of a label, it gets an underscore at its end.
 - New files are read from their start. So are files that log rotation has made from them, such as
   `app.log.1` or `app.log-20260102`, unless they were read before under their old name.
 - Lines longer than 256 KB become several records.
