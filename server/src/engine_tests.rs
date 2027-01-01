@@ -419,13 +419,35 @@ async fn finds_fields_beyond_the_names_it_knows() {
         let fields = (0..500).map(|n| (format!("f{part}_{n}"), json!(n)));
         write(&engine, json!([fields.collect::<Map<_, _>>()])).await;
     }
-    write(&engine, json!([{"_timestamp": T0 + 1, "User": "bob"}])).await;
+    let records = json!([
+        {"_timestamp": T0 + 1, "User": "bob", "app.kubernetes.io/name": "web", "trace:id": "t1"},
+        {"_timestamp": T0, "message": "app kubernetes io name web, trace id t1, http a b c d"},
+    ]);
+    write(&engine, records).await;
     // whatever is in memory, and then in a segment
     for _ in 0..2 {
         assert_eq!(search(&engine, "user=bob").await.len(), 1);
         assert_eq!(search(&engine, "user=bob").await[0]["user"], "bob");
         assert_eq!(search(&engine, "user=eve").await.len(), 0);
         assert!(!is_missing("user=bob"));
+        for name in [
+            "app.kubernetes.io/name=web",
+            "app_kubernetes_io_name=web",
+            "trace:id=t1",
+        ] {
+            let hits = search(&engine, name).await;
+            assert_eq!(hits.len(), 1, "{name}");
+            assert_eq!(hits[0]["user"], "bob", "{name}");
+        }
+        for words in [
+            "\"app.kubernetes.io/name=web\"",
+            "http://a/b?c=d",
+            "\"trace:id=t1\"",
+        ] {
+            let hits = search(&engine, words).await;
+            assert_eq!(hits.len(), 1, "{words}");
+            assert!(hits[0]["message"].is_string(), "{words}");
+        }
         engine.flush(&mut None).await.unwrap();
     }
 }

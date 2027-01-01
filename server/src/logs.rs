@@ -54,6 +54,12 @@ struct State {
     extra: BTreeSet<String>,
 }
 
+/// Whether it looks like `trace:id` or `app.kubernetes.io/name`, and not like an address or a path.
+fn is_key(name: &str) -> bool {
+    let is_part = |c: char| c.is_alphanumeric() || "_.-@:/".contains(c);
+    name.chars().all(is_part) && name.starts_with(char::is_alphanumeric) && !name.contains("://")
+}
+
 impl State {
     fn has_field(&self, name: &str) -> bool {
         self.fields.iter().any(|(field, _)| field == name) || self.extra.contains(name)
@@ -162,7 +168,10 @@ impl Logs {
     pub fn field_name(&self, name: &str) -> Option<String> {
         let state = self.state.read().unwrap();
         let mut names = [name.to_string(), clean_field(name)].into_iter();
-        names.find(|name| state.has_field(name))
+        let known = names.find(|name| state.has_field(name));
+        // with too many names to know them all, it may be one if it looks like one
+        let may_be = state.extra.len() >= MAX_NAMES && is_key(name);
+        known.or_else(|| may_be.then(|| clean_field(name)))
     }
 
     pub fn freeze(&self, through: u64) {
