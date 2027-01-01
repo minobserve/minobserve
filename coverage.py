@@ -15,7 +15,7 @@ import re
 import sys
 
 # what could make Verus accept something without a proof, other than external_body, which is counted
-UNKNOWN = r"\b(?:assume|admit|assume_specification|assume_new)\b\s*(?:::<[^>]*>)?\s*[(\[]|verifier::external(?!_body)|exec_allows_no_decreases"
+UNKNOWN = r"\b(?:assume|admit|assume_specification|assume_new)\b\s*(?:::<[^>]*>)?\s*[(\[]|\baxiom\b|verifier\s*(?:::|\()\s*(?:external(?!_body)|assume_termination)|exec_allows_no_decreases"
 WORDS = r"(?:pub(?:\([^)]*\))?\s+|open\s+|closed\s+|broadcast\s+|uninterp\s+|exec\s+|const\s+|async\s+|unsafe\s+|spec(?:\([^)]*\))?\s+|proof\s+)*"
 
 
@@ -46,6 +46,8 @@ def functions(code):
     found = []
     for match in re.finditer(rf"((?:#\[[^\]]*\]\s*)*)({WORDS})\bfn\s+(\w+)", code):
         attributes, words, name = match.groups()
+        if re.search(r"\bproof\b", words) and "external_body" in attributes:
+            raise ValueError(f"{name} is assumed, so the functions that use it are not proven")
         if re.search(r"\b(?:spec|proof)\b", words) or inside("test", match.start(3)):
             continue
         is_proven = inside("proven", match.start(3)) and "external_body" not in attributes
@@ -129,7 +131,8 @@ mod tests { #[test] fn a_test() {} }
     found = [(1, "outside", False), (6, "proven", True), (10, "trusted", False), (11, "method", True), (13, "after", False)]
     assert functions(code) == found, functions(code)
     assert proven_lines(code, [1, 6, 7, 10, 11, 13]) == 3
-    for wrong in ["assume(false);", "admit();", "#[verifier::external]", "assume_specification[f]"]:
+    for wrong in ["assume(false);", "admit();", "assume_specification[f]", "#[verifier::external]", "#[verifier(external)] fn g() { }",
+                  "axiom fn g() ensures false;", "#[verifier::external_body] proof fn g() { }", "#[verifier::assume_termination]"]:
         try:
             functions("verus! { fn f() { } " + wrong + " }")
         except ValueError:

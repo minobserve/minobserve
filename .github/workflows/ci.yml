@@ -39,9 +39,11 @@ jobs:
           echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
       # runs all tests, as cargo test does
       - run: cargo llvm-cov --locked --workspace --lcov --output-path "$RUNNER_TEMP/lcov.info"
-      - run: ./coverage.py test && ./coverage.py "$RUNNER_TEMP/lcov.info" badges | tee -a "$GITHUB_STEP_SUMMARY"
+      # with bash, a failure before the pipe counts as well
+      - shell: bash
+        run: ./coverage.py test && ./coverage.py "$RUNNER_TEMP/lcov.info" badges | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: { name: badges, path: badges, retention-days: 7 }
+        with: { name: badges, path: badges, retention-days: 7, if-no-files-found: error }
       - run: cargo fmt --check && cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings && cargo test --locked
         working-directory: web
 
