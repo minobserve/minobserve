@@ -229,8 +229,11 @@ instead: a list of time, value and number of records.
    its words from 1 MB on. The new version of the table is then written, and the log deleted.
 3. Eight or more small segments become one.
 4. Each segment of logs has a summary in `meta/`: counts for each minute (or longer, if it covers
-   more than a day), the time and number ranges of each 1024 records, and a Bloom filter of the
+   more than a day or very many different times), the time and number ranges of each 1024 records, and a Bloom filter of the
    words. It takes 1 to 2 % of the space of the segment.
+
+However the records look, a segment is made in batches of 8192 records, and its index in parts of
+32 MB, so this needs little more memory than the records themselves.
 
 After a crash the log fills the memory again. Each table knows the last log file it has saved, so
 that nothing is added twice.

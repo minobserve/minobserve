@@ -41,6 +41,8 @@ const MINUTE: i64 = 60_000_000;
 const MAX_VALUES: usize = 16;
 const MAX_VALUE_BYTES: usize = 100;
 const MAX_NAMES: usize = 1000;
+/// Records of many different times or values would need much memory otherwise.
+const MAX_COUNTS: usize = 1 << 18;
 /// Whole numbers up to here are exact as a float.
 const MAX_EXACT: f64 = 9e15;
 const BLOCK: usize = 64;
@@ -159,6 +161,33 @@ impl Summary {
         for name in names.filter(|name| *name != TIME && *name != OVERFLOW) {
             self.add_numbers(batch, name, first);
             self.add_values(&reader, name, times, first == 0);
+            self.limit_counts();
+        }
+        self.limit_counts();
+    }
+
+    /// Makes time slots longer and counts fewer fields by value, until the rest has room.
+    fn limit_counts(&mut self) {
+        while self.totals.len() > MAX_COUNTS {
+            const LONGER: i64 = 16;
+            self.unit *= LONGER;
+            let fields = self.values.values_mut().map(|found| &mut found.counts);
+            for counts in fields.chain([&mut self.totals]) {
+                for ((slot, value), count) in std::mem::take(counts) {
+                    *counts.entry((slot.div_euclid(LONGER), value)).or_insert(0) += count;
+                }
+            }
+        }
+        let mut size: usize = self.values.values().map(|found| found.counts.len()).sum();
+        while size > MAX_COUNTS {
+            let fields = self.values.iter();
+            let largest = fields.max_by_key(|(_, found)| found.counts.len());
+            let name = largest.expect("some have counts").0.clone();
+            size -= self
+                .values
+                .remove(&name)
+                .map_or(0, |found| found.counts.len());
+            self.others.insert(name);
         }
     }
 
@@ -184,8 +213,12 @@ impl Summary {
         let Some(mut found) = self.values.remove(name) else {
             return;
         };
+        // a field with values that are not in its column is not here any more
+        let column = reader.column(name);
+        // neighbours often have the same key
+        let (mut last, mut count) = ((0, 0), 0);
         for (row, time) in times.iter().enumerate() {
-            let value = reader.get(name, row);
+            let value = column.and_then(|column| column.get(row));
             let is_same = |known: &Option<Value>| match (known, &value) {
                 (None, None) => true,
                 (Some(known), Some(cell)) => Cell::from_json(known).as_ref() == Some(cell),
@@ -209,7 +242,14 @@ impl Summary {
                 }
             };
             let key = (self.slot(*time), index as u8);
-            *found.counts.entry(key).or_insert(0) += 1;
+            if key != last && count > 0 {
+                *found.counts.entry(last).or_insert(0) += count;
+                count = 0;
+            }
+            (last, count) = (key, count + 1);
+        }
+        if count > 0 {
+            *found.counts.entry(last).or_insert(0) += count;
         }
         self.values.insert(name.to_string(), found);
     }
@@ -368,6 +408,31 @@ mod tests {
             let step = step.copied().unwrap_or(86_400) * 1_000_000;
             assert!(Summary::new(0, minutes * MINUTE).fits(step), "{minutes}");
         }
+    }
+
+    #[test]
+    fn counts_of_many_times_stay_small() {
+        const DAY: i64 = 1440 * MINUTE;
+        let mut summary = Summary::new(0, 400_000 * DAY);
+        let fields: Vec<_> = (0..40)
+            .map(|n| (format!("f{n}"), crate::record::Kind::Int))
+            .collect();
+        for start in (0..400_000).step_by(20_000) {
+            let rows = (start..start + 20_000).map(|n| (n * DAY, r#"{"f1":1,"f2":2}"#));
+            summary.add(&crate::record::to_batch(rows, &fields, None));
+            let counts = summary.values.values().map(|found| found.counts.len());
+            assert!(counts.sum::<usize>() <= MAX_COUNTS && summary.totals.len() <= MAX_COUNTS);
+        }
+        let counts = |name| summary.counts(name).map(|(_, _, count)| count).sum::<u64>();
+        assert_eq!((counts(None), counts(Some("f2"))), (400_000, 400_000));
+        // what is counted no more is not missing
+        assert!(
+            summary
+                .values("f1")
+                .is_none_or(|values| values == [Some(Cell::Int(1))])
+        );
+        assert!(!summary.is_missing("f1") && summary.is_missing("f3"));
+        assert!(!summary.fits(DAY) && summary.fits(16 * DAY));
     }
 
     #[test]

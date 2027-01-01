@@ -234,6 +234,10 @@ impl Files {
     /// Deletes the local files of a segment apart from its summary.
     pub fn delete(&self, name: &str) {
         delete(fs::remove_file(self.dir.join("data").join(name)));
+        self.delete_index(name);
+    }
+
+    pub fn delete_index(&self, name: &str) {
         delete(fs::remove_file(self.dir.join("text").join(name)));
     }
 

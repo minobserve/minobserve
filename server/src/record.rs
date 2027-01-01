@@ -24,7 +24,7 @@ use std::{
 
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
-    builder::{BooleanBuilder, Float64Builder, Int64Builder, StringBuilder},
+    builder::{ArrayBuilder, BooleanBuilder, Float64Builder, Int64Builder, StringBuilder},
 };
 use arrow_schema::{DataType, Field, Schema};
 use chrono::DateTime;
@@ -68,6 +68,19 @@ impl Kind {
             Value::Number(number) if number.is_i64() => Self::Int,
             Value::Number(number) if number.is_f64() => Self::Float,
             _ => Self::Text,
+        }
+    }
+
+    /// Whether a column of this kind can have the value.
+    fn can_hold(self, value: &Value) -> bool {
+        match self {
+            Self::Int => value.as_i64().is_some(),
+            // a large integer would lose digits
+            Self::Float => value
+                .as_f64()
+                .is_some_and(|n| value.as_i64().is_none_or(|i| n as i64 == i)),
+            Self::Bool => value.is_boolean(),
+            Self::Text => value.is_string(),
         }
     }
 
@@ -401,34 +414,23 @@ impl Builder {
         }
     }
 
-    /// False if the value has another type. The row is then null.
-    fn append(&mut self, value: Option<&Value>) -> bool {
-        let fits = match (self, value) {
-            (Self::Int(column), value) => {
-                let number = value.and_then(Value::as_i64);
-                column.append_option(number);
-                number.is_some()
-            }
-            (Self::Float(column), value) => {
-                // a large integer would lose digits
-                let is_exact =
-                    |n: &f64| value.and_then(Value::as_i64).is_none_or(|i| *n as i64 == i);
-                let number = value.and_then(Value::as_f64).filter(is_exact);
-                column.append_option(number);
-                number.is_some()
-            }
-            (Self::Bool(column), value) => {
-                let flag = value.and_then(Value::as_bool);
-                column.append_option(flag);
-                flag.is_some()
-            }
-            (Self::Text(column), value) => {
-                let text = value.and_then(Value::as_str);
-                column.append_option(text);
-                text.is_some()
-            }
-        };
-        fits || value.is_none()
+    fn append(&mut self, value: &Value) {
+        match self {
+            Self::Int(column) => column.append_option(value.as_i64()),
+            Self::Float(column) => column.append_option(value.as_f64()),
+            Self::Bool(column) => column.append_option(value.as_bool()),
+            Self::Text(column) => column.append_option(value.as_str()),
+        }
+    }
+
+    /// Adds missing values until there are as many as `rows`.
+    fn fill(&mut self, rows: usize) {
+        match self {
+            Self::Int(column) => column.append_nulls(rows - column.len()),
+            Self::Float(column) => column.append_nulls(rows - column.len()),
+            Self::Bool(column) => column.append_nulls(rows - column.len()),
+            Self::Text(column) => column.append_nulls(rows - column.len()),
+        }
     }
 
     fn finish(self) -> ArrayRef {
@@ -441,47 +443,122 @@ impl Builder {
     }
 }
 
+fn is_empty(array: &ArrayRef) -> bool {
+    array.null_count() == array.len()
+}
+
 /// The records as columns, without those that would be empty. `only` limits the columns.
 pub fn to_batch<'a>(
     rows: impl IntoIterator<Item = (i64, &'a str)>,
     fields: &Fields,
     only: Option<&[String]>,
 ) -> RecordBatch {
-    let is_wanted = |name: &str| only.is_none_or(|only| only.iter().any(|o| o == name));
-    let index: BTreeMap<&str, usize> = fields
-        .iter()
-        .enumerate()
+    let mut columns = to_columns(rows, fields, only);
+    columns.retain(|(name, array)| *name == TIME || !is_empty(array));
+    batch_of(columns)
+}
+
+/// The columns that some records need, which is known before they are in the memory.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Used {
+    fields: Fields,
+    overflow: bool,
+}
+
+impl Used {
+    pub fn by<'a>(rows: impl IntoIterator<Item = &'a str>, fields: &Fields) -> Self {
+        let index = by_name(fields);
+        let mut is_used = vec![false; fields.len()];
+        let mut overflow = false;
+        for json in rows {
+            let record: Map<String, Value> = serde_json::from_str(json).unwrap_or_default();
+            for (name, value) in &record {
+                match index.get(name.as_str()) {
+                    Some(index) if fields[*index].1.can_hold(value) => is_used[*index] = true,
+                    _ => overflow = true,
+                }
+            }
+        }
+        let used = fields.iter().zip(is_used).filter(|(_, is_used)| *is_used);
+        Self {
+            fields: used.map(|(field, _)| field.clone()).collect(),
+            overflow,
+        }
+    }
+
+    pub fn names(&self) -> Vec<&str> {
+        let names = self.fields.iter().map(|(name, _)| name.as_str());
+        let all = [TIME].into_iter().chain(names);
+        all.chain(self.overflow.then_some(OVERFLOW)).collect()
+    }
+
+    /// Some of the records, always with the same columns.
+    pub fn to_batch<'a>(&self, rows: impl IntoIterator<Item = (i64, &'a str)>) -> RecordBatch {
+        let mut columns = to_columns(rows, &self.fields, None);
+        columns.retain(|(name, _)| *name != OVERFLOW || self.overflow);
+        batch_of(columns)
+    }
+}
+
+fn by_name(fields: &Fields) -> BTreeMap<&str, usize> {
+    let names = fields.iter().enumerate();
+    names
         .map(|(index, (name, _))| (name.as_str(), index))
-        .collect();
+        .collect()
+}
+
+/// A value for each of the records, also if all are missing.
+fn to_columns<'a, 'f>(
+    rows: impl IntoIterator<Item = (i64, &'a str)>,
+    fields: &'f Fields,
+    only: Option<&[String]>,
+) -> Vec<(&'f str, ArrayRef)> {
+    let is_wanted = |name: &str| only.is_none_or(|only| only.iter().any(|o| o == name));
+    let index = by_name(fields);
     let mut columns: Vec<Option<Builder>> = fields
         .iter()
         .map(|(name, kind)| is_wanted(name).then(|| Builder::new(*kind)))
         .collect();
     let mut times = Int64Builder::new();
     let mut overflow = StringBuilder::new();
-    for (time, json) in rows {
+    for (row, (time, json)) in rows.into_iter().enumerate() {
         let mut record: Map<String, Value> = serde_json::from_str(json).unwrap_or_default();
         times.append_value(time);
-        for ((name, _), column) in fields.iter().zip(&mut columns) {
-            if let Some(column) = column
-                && column.append(record.get(name))
-            {
-                record.remove(name);
-            }
-        }
         // what is left has no column, or a value that does not fit into it
-        record.retain(|name, _| match index.get(name.as_str()) {
-            Some(index) => columns[*index].is_some(),
-            None => is_wanted(name),
+        record.retain(|name, value| {
+            let Some(index) = index.get(name.as_str()) else {
+                return is_wanted(name);
+            };
+            let Some(column) = &mut columns[*index] else {
+                return false;
+            };
+            let has_place = fields[*index].1.can_hold(value);
+            if has_place {
+                column.fill(row);
+                column.append(value);
+            }
+            !has_place
         });
         let rest = (!record.is_empty()).then(|| Value::Object(record).to_string());
         overflow.append_option(rest);
     }
-    let named = fields.iter().zip(columns);
-    let mut arrays = vec![(TIME, Arc::new(times.finish()) as ArrayRef)];
-    arrays.extend(named.filter_map(|((name, _), column)| Some((name.as_str(), column?.finish()))));
+    let times = times.finish();
+    let named = fields
+        .iter()
+        .zip(columns)
+        .filter_map(|((name, _), column)| {
+            let mut column = column?;
+            column.fill(times.len());
+            Some((name.as_str(), column.finish()))
+        });
+    let named: Vec<_> = named.collect();
+    let mut arrays = vec![(TIME, Arc::new(times) as ArrayRef)];
+    arrays.extend(named);
     arrays.push((OVERFLOW, Arc::new(overflow.finish())));
-    arrays.retain(|(name, array)| *name == TIME || array.null_count() < array.len());
+    arrays
+}
+
+fn batch_of(arrays: Vec<(&str, ArrayRef)>) -> RecordBatch {
     let schema = arrays
         .iter()
         .map(|(name, array)| Field::new(*name, array.data_type().clone(), *name != TIME));
@@ -527,7 +604,7 @@ impl<'a> Cell<'a> {
     }
 }
 
-enum Column<'a> {
+pub enum Column<'a> {
     Int(&'a Int64Array),
     Float(&'a Float64Array),
     Bool(&'a BooleanArray),
@@ -543,7 +620,7 @@ impl<'a> Column<'a> {
             .or_else(|| array.downcast_ref().map(Self::Text))
     }
 
-    fn get(&self, row: usize) -> Option<Cell<'a>> {
+    pub fn get(&self, row: usize) -> Option<Cell<'a>> {
         match self {
             Self::Int(array) => array.is_valid(row).then(|| Cell::Int(array.value(row))),
             Self::Float(array) => array.is_valid(row).then(|| Cell::Float(array.value(row))),
@@ -576,13 +653,17 @@ impl<'a> Reader<'a> {
         }
     }
 
+    pub fn column(&self, name: &str) -> Option<&Column<'a>> {
+        self.columns.get(name)
+    }
+
     fn overflow(&self, row: usize) -> Option<Map<String, Value>> {
         let overflow = self.overflow.filter(|array| array.is_valid(row))?;
         serde_json::from_str(overflow.value(row)).ok()
     }
 
     pub fn get(&self, field: &str, row: usize) -> Option<Cell<'a>> {
-        let column = self.columns.get(field).and_then(|column| column.get(row));
+        let column = self.column(field).and_then(|column| column.get(row));
         column.or_else(|| {
             Some(match self.overflow(row)?.remove(field)? {
                 Value::Number(number) => match number.as_i64() {
@@ -631,6 +712,28 @@ mod tests {
     fn batch(chunk: &Chunk, only: Option<&[String]>) -> RecordBatch {
         let rows = chunk.rows.iter().map(|(time, json)| (*time, &**json));
         to_batch(rows, &chunk.fields, only)
+    }
+
+    #[test]
+    fn a_batch_of_some_records_has_the_columns_of_all() {
+        let body =
+            br#"[{"a":1},{"a":"x","b":2.5},{"c":true},{"c":"no"},{"d":9007199254740993},{"a":2}]"#;
+        let (chunk, _) = parse(body, 5, None).unwrap();
+        let mut fields = chunk.fields.clone();
+        fields.push(("none".to_string(), Kind::Text));
+        // in this column an integer would lose digits
+        fields.iter_mut().find(|(name, _)| name == "d").unwrap().1 = Kind::Float;
+        let used = Used::by(chunk.rows.iter().map(|(_, json)| &**json), &fields);
+        assert_eq!(used.names(), [TIME, "a", "b", "c", OVERFLOW]);
+        let parts = chunk.rows.iter().map(|(time, json)| {
+            let part = used.to_batch([(*time, &**json)]);
+            assert_eq!(part.num_columns(), 5);
+            records(&part).remove(0)
+        });
+        let whole = batch(&chunk, None);
+        assert_eq!(parts.collect::<Vec<_>>(), records(&whole));
+        let rows = chunk.rows[..1].iter().map(|(time, json)| (*time, &**json));
+        assert_eq!(Used::by(["{}"], &fields).to_batch(rows).num_columns(), 1);
     }
 
     #[test]

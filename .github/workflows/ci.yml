@@ -29,7 +29,7 @@ jobs:
       - run: cargo fmt --check && cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings && cargo test --locked
         working-directory: web
 
-  # crashes, power loss, full disks and log rotation
+  # crashes, power loss, full disks, log rotation, and records that need much memory
   failures:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -39,6 +39,7 @@ jobs:
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - run: cargo build --locked --release -p minobserve-agent -p minobserve-server
       - run: sudo python3 tests/failures.py target/release 60
+      - run: python3 tests/memory.py target/release
 
   proofs:
     runs-on: ubuntu-24.04
