@@ -26,6 +26,7 @@ mod logins;
 mod logs;
 mod metrics;
 mod promql;
+mod quotas;
 mod record;
 mod remote;
 mod remote_log;

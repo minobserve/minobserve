@@ -379,6 +379,28 @@ fn a_full_disk_does_not_lower_the_limit() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_record_from_the_future_does_not_protect_old_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path());
+    config.max_age = Some(Duration::from_secs(3600));
+    let engine = Engine::open(config).await.unwrap();
+    let day = 86_400_000_000;
+    for (time, message) in [
+        (now() - day, "old"),
+        (now() + day, "future"),
+        (now(), "new"),
+    ] {
+        write(&engine, json!([{"_timestamp": time, "message": message}])).await;
+        engine.flush(&mut None).await.unwrap();
+    }
+    engine.tidy().await.unwrap();
+    let logs = engine.log_stream("o", "s").unwrap();
+    let search = Search::new(&logs, "", 0, now() + 2 * day);
+    let left = search.records(0, 10).await.unwrap();
+    assert!(left.iter().map(|r| &r["message"]).eq(["future", "new"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_client_that_hangs_up_leaves_no_memory_counted() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = config(dir.path());
@@ -394,4 +416,25 @@ async fn a_client_that_hangs_up_leaves_no_memory_counted() {
     let hung_up = tokio::time::timeout(Duration::from_millis(100), write(&engine, records));
     assert!(hung_up.await.is_err());
     assert_eq!(settled().await, 2 * one);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_does_not_make_samples_from_the_future_newer() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(config(dir.path())).await.unwrap();
+    let next_year = (now() - T0) / 60_000_000 + 365 * 1440;
+    for minute in next_year..next_year + 12 {
+        write_metric(&engine, minute..minute + 1).await;
+        engine.flush(&mut None).await.unwrap();
+    }
+    let written = now();
+    let metrics = engine.metrics("o").unwrap();
+    while metrics.compact(1 << 20).await.unwrap() {}
+    let segments = metrics.table.segments();
+    assert!(segments.len() < 12);
+    assert!(
+        segments
+            .iter()
+            .all(|segment| segment.info.age_time() <= written)
+    );
 }

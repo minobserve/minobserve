@@ -76,6 +76,16 @@ pub enum Data {
     },
 }
 
+impl Data {
+    /// How large the records are, before compression.
+    pub fn size(&self) -> usize {
+        match self {
+            Self::Logs { chunk, .. } => chunk.bytes,
+            Self::Metrics { chunk, .. } => chunk.bytes,
+        }
+    }
+}
+
 /// Shows that a write is safe, and where.
 #[derive(Clone, Copy)]
 #[allow(
@@ -861,11 +871,11 @@ impl Engine {
             let all = store.table().segments();
             segments.extend(all.iter().map(|segment| (index, segment.clone())));
         }
-        segments.sort_by_key(|(_, segment)| segment.info.end);
+        segments.sort_by_key(|(_, segment)| segment.info.age_time());
         let mut remove: BTreeMap<usize, Vec<Arc<Segment>>> = BTreeMap::new();
         let (mut is_waiting, mut summaries) = (false, vec![]);
         for (index, segment) in segments {
-            let is_old = segment.info.end < oldest;
+            let is_old = segment.info.age_time() < oldest;
             if excess == 0 && !is_old {
                 break;
             }

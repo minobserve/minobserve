@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
+    engine::now,
     files::{Batches, Files},
     index,
     remote::Remote,
@@ -58,6 +59,17 @@ pub struct Info {
     /// The size of the summary. Segments of older versions have none.
     #[serde(default)]
     pub summary_bytes: u64,
+    /// When the server saved the last of it. Segments of older versions do not have it.
+    #[serde(default)]
+    pub saved: Option<i64>,
+}
+
+impl Info {
+    /// By this the oldest segments are found. Clients can send any time, so one in the future does
+    /// not count.
+    pub fn age_time(&self) -> i64 {
+        self.end.min(self.saved.unwrap_or_else(now))
+    }
 }
 
 pub struct Segment {
@@ -553,6 +565,9 @@ pub fn merged_info(segments: &[Arc<Segment>]) -> Info {
         start: infos().map(|info| info.start).min().unwrap_or(0),
         end: infos().map(|info| info.end).max().unwrap_or(0),
         raw: infos().map(|info| info.raw).sum(),
+        saved: infos()
+            .map(|info| info.saved.unwrap_or(info.age_time()))
+            .max(),
         ..Info::default()
     }
 }
@@ -560,6 +575,19 @@ pub fn merged_info(segments: &[Arc<Segment>]) -> Info {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_time_in_the_future_does_not_count() {
+        let info = |end, saved| Info {
+            end,
+            saved,
+            ..Info::default()
+        };
+        assert_eq!(info(5, Some(9)).age_time(), 5);
+        assert_eq!(info(50, Some(9)).age_time(), 9);
+        let year = 365 * 86_400_000_000;
+        assert!(info(now() + year, None).age_time() <= now());
+    }
 
     #[test]
     fn merges_small_neighbours() {
