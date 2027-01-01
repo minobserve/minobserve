@@ -60,7 +60,7 @@ class Program:
         self.dir, self.image = f"{work}/{name}", f"{work}/{name}.img"
         self.env = {**env, "MINOBSERVE_DATA_DIR": self.dir + "/data"}
         self.log = open(f"{work}/{name}.log", "ab")
-        self.stops, self.full_since = [], None
+        self.stops, self.full_since, self.full_until = [], None, 0
         run("truncate", "-s", f"{megabytes}M", self.image)
         run("mkfs.ext4", "-q", self.image)
         os.mkdir(self.dir)
@@ -77,8 +77,10 @@ class Program:
         self.process.kill()
         self.process.wait()
         now = time.time()
-        # what it had only in its memory: the last scrape, or all since its disk was full
-        self.stops.append((self.full_since or now - 1.5, now))
+        # what it had only in its memory: the last scrape, or all since its disk was full, which
+        # it writes with the next scrape after there is room
+        is_full = self.full_since and now < self.full_until + 1.5
+        self.stops.append((self.full_since if is_full else now - 1.5, now))
 
     def cut_power(self):
         fd = os.open(self.dir, os.O_RDONLY)
@@ -102,7 +104,7 @@ class Program:
             return False
 
     def fill_disk(self):
-        self.full_since = time.time() - 1.5
+        self.full_since, self.full_until = time.time() - 1.5, float("inf")
         for size in (1 << 20, 4096, 1):
             try:
                 with open(self.dir + "/filler", "ab", buffering=0) as filler:
@@ -114,7 +116,11 @@ class Program:
     def free_disk(self):
         if os.path.exists(self.dir + "/filler"):
             os.remove(self.dir + "/filler")
-        self.full_since = None
+            # otherwise it is back after a power cut
+            fd = os.open(self.dir, os.O_RDONLY)
+            os.fsync(fd)
+            os.close(fd)
+        self.full_until = time.time()
 
 
 class Metrics(http.server.BaseHTTPRequestHandler):
@@ -162,17 +168,22 @@ def write_logs():
 def seen_lines():
     seen = Counter()
     end = int(time.time() * 1e6) + 1
-    start = int(start_time * 1e6)
+    start, length = int(start_time * 1e6), 2_000_000
     # in stretches, since one search returns a limited number of records
     while start < end:
-        body = {"stream": "logs", "start": start, "end": start + 2_000_000, "size": 100_000}
+        body = {"stream": "logs", "start": start, "end": start + length, "size": 100_000}
         hits = call("_query", body)["hits"]
-        assert len(hits) < 100_000
+        if len(hits) == 100_000:
+            # the agent has just sent much of what waited
+            length //= 2
+            assert length > 0
+            continue
         for hit in hits:
             assert hit["cluster"] == CLUSTER and hit["cluster_"] == "other", hit
             file, n, _ = hit["message"].split()
             seen[int(file[4:]), int(n[1:])] += 1
-        start += 2_000_000
+        start += length
+        length = 2_000_000
     return seen
 
 
