@@ -422,6 +422,7 @@ async fn finds_fields_beyond_the_names_it_knows() {
     let records = json!([
         {"_timestamp": T0 + 1, "User": "bob", "app.kubernetes.io/name": "web", "trace:id": "t1"},
         {"_timestamp": T0, "message": "app kubernetes io name web, trace id t1, http a b c d"},
+        {"_timestamp": T0, "message": "var log app web, C Windows web, x y z web"},
     ]);
     write(&engine, records).await;
     // whatever is in memory, and then in a segment
@@ -441,8 +442,11 @@ async fn finds_fields_beyond_the_names_it_knows() {
         }
         for words in [
             "\"app.kubernetes.io/name=web\"",
-            "http://a/b?c=d",
             "\"trace:id=t1\"",
+            "http://a/b?c=d",
+            "var/log/app=web",
+            "C:/Windows=web",
+            "x:y:z=web",
         ] {
             let hits = search(&engine, words).await;
             assert_eq!(hits.len(), 1, "{words}");
