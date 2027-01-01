@@ -36,6 +36,7 @@ load rancher/mirrored-pause:3.6 "minobserve-agent:$tag" "minobserve-server:$tag"
 sed -e "s/persistentVolumeClaim: { claimName: data }/hostPath: { path: \/server }/" \
     -e "s/image: \(minobserve-.*\)/image: docker.io\/library\/\1:$tag/" \
     -e "s/^  ports: \[{ port: 5080 }\]/  clusterIP: 10.43.0.80\n  ports: [{ port: 5080 }]/" \
+    -e "s/change-me/secret-of-the-test/" \
     -e "s/minobserve-server:5080/10.43.0.80:5080/" deploy/k8s.yaml |
     docker exec -i "$NODE" kubectl apply -f - >/dev/null
 node kubectl -n minobserve rollout status statefulset/minobserve-server --timeout=90s
@@ -50,7 +51,7 @@ import base64, collections, json, subprocess, sys, time
 node, lines = sys.argv[1], int(sys.argv[2])
 now = int(time.time() * 1e6)
 body = {"stream": "logs", "search": "container=alpine", "start": now - 3600 * 10**6, "end": now, "size": 100000}
-login = base64.b64encode(b"admin:change-me").decode()
+login = base64.b64encode(b"admin:secret-of-the-test").decode()
 reply = subprocess.check_output([
     "docker", "exec", node, "wget", "-qO-", "-T", "10", "--header", f"Authorization: Basic {login}",
     "--header", "Content-Type: application/json", "--post-data", json.dumps(body),

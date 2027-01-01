@@ -260,16 +260,14 @@ impl App {
     fn main_login(&self, address: IpAddr, user: &str, password: &str) -> Result<Login, Failure> {
         if self.attempts.is_blocked(address) {
             self.attempts.report(address, user);
-            let message = "Too many wrong passwords. Try again in a minute".to_string();
-            return Err(Failure(StatusCode::TOO_MANY_REQUESTS, message));
+            return Err(too_many_tries());
         }
         if self.is_main(user, password) {
             return Ok(Login::Main);
         }
         self.attempts.failed(address);
         self.attempts.report(address, user);
-        let message = "The name or password is wrong".to_string();
-        Err(Failure(StatusCode::UNAUTHORIZED, message))
+        Err(is_wrong())
     }
 
     /// The address of the client, as far as it is known.
@@ -344,6 +342,16 @@ impl App {
         // every other name gets the same replies, so that nobody can find out the right one
         login.map_or_else(|| self.main_login(address, user, password), Ok)
     }
+}
+
+fn too_many_tries() -> Failure {
+    let message = "Too many wrong passwords. Try again in a minute".to_string();
+    Failure(StatusCode::TOO_MANY_REQUESTS, message)
+}
+
+fn is_wrong() -> Failure {
+    let message = "The name or password is wrong".to_string();
+    Failure(StatusCode::UNAUTHORIZED, message)
 }
 
 async fn main_only(
@@ -446,12 +454,17 @@ async fn protect(mut response: Response) -> Response {
         (header::REFERRER_POLICY, "same-origin"),
         (
             header::CONTENT_SECURITY_POLICY,
-            "frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'",
+            "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' \
+             'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; \
+             base-uri 'self'; form-action 'self'",
         ),
     ] {
         let value = HeaderValue::from_static(value);
         response.headers_mut().insert(name, value);
     }
+    // what is not a file of the UI can have records
+    let cache = response.headers_mut().entry(header::CACHE_CONTROL);
+    cache.or_insert(HeaderValue::from_static("no-store"));
     response
 }
 
@@ -1079,7 +1092,7 @@ mod tests {
     async fn a_cluster_can_only_write_as_itself() {
         let dir = tempfile::tempdir().unwrap();
         let list = dir.path().join("clusters");
-        std::fs::write(&list, "berlin:b\nparis:p\n").unwrap();
+        std::fs::write(&list, "berlin:berlin-secret\nparis:paris-secret\n").unwrap();
         let mut config = Config::for_test(dir.path());
         config.clusters_file = Some(list);
         let engine = Engine::open(config.clone()).await.unwrap();
@@ -1096,10 +1109,10 @@ mod tests {
         let logs = br#"[{"n":1,"Cluster":"paris"},{"n":2}]"#.to_vec();
         let uri = "/api/o/s/_json";
         assert_eq!(
-            send("POST", uri, "berlin:b", logs.clone()).await,
+            send("POST", uri, "berlin:berlin-secret", logs.clone()).await,
             StatusCode::OK
         );
-        for login in ["berlin:p", "rome:", "berlin:", "berlin", "u:b"] {
+        for login in ["berlin:paris-secret", "rome:", "berlin:", "berlin", "u:b"] {
             let status = send("POST", uri, login, logs.clone()).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{login}");
         }
@@ -1121,7 +1134,7 @@ mod tests {
         let body = metrics::encode_for_test(&chunk);
         let uri = "/api/o/prometheus/api/v1/write";
         assert_eq!(
-            send("POST", uri, "paris:p", body).await,
+            send("POST", uri, "paris:paris-secret", body).await,
             StatusCode::NO_CONTENT
         );
 
@@ -1132,13 +1145,13 @@ mod tests {
             ("GET", "/api/o/prometheus/api/v1/query?query=m"),
             ("GET", "/api/o/prometheus/api/v1/labels"),
         ] {
-            let status = send(method, uri, "berlin:b", vec![]).await;
+            let status = send(method, uri, "berlin:berlin-secret", vec![]).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
             let status = send(method, uri, "x:y", vec![]).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
         }
-        let form = br#"{"name":"berlin","password":"b"}"#.to_vec();
-        let status = send("POST", "/auth/login", "berlin:b", form).await;
+        let form = br#"{"name":"berlin","password":"berlin-secret"}"#.to_vec();
+        let status = send("POST", "/auth/login", "berlin:berlin-secret", form).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
@@ -1168,6 +1181,7 @@ mod tests {
             let reply = send(&app1, request, &body).await;
             assert_eq!(reply.status(), StatusCode::OK);
             assert_eq!(reply.headers()[header::X_FRAME_OPTIONS], "DENY");
+            assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
             let cookie = reply.headers()[header::SET_COOKIE].to_str().unwrap();
             cookie.to_string()
         };
@@ -1194,7 +1208,7 @@ mod tests {
     async fn wrong_passwords_do_not_keep_agents_out() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::for_test(dir.path());
-        std::fs::write(dir.path().join("clusters"), "berlin:b\n").unwrap();
+        std::fs::write(dir.path().join("clusters"), "berlin:berlin-secret\n").unwrap();
         config.clusters_file = Some(dir.path().join("clusters"));
         config.client_ip_header = Some(HeaderName::from_static("x-real-ip"));
         let engine = Engine::open(config.clone()).await.unwrap();
@@ -1238,7 +1252,7 @@ mod tests {
                 assert_eq!(status, expected, "{name} {n}");
             }
         }
-        for (login, expected) in [("u:p", blocked), ("berlin:b", StatusCode::OK)] {
+        for (login, expected) in [("u:p", blocked), ("berlin:berlin-secret", StatusCode::OK)] {
             let login = format!("Basic {}", BASE64_STANDARD.encode(login));
             let request = axum::http::Request::post("/api/o/s/_json")
                 .header(header::AUTHORIZATION, login)
@@ -1247,13 +1261,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_page_can_run_with_its_policy() {
+        let page = include_str!("../../web/index.html");
+        let scripts = page.matches("<script").count();
+        let files = page
+            .matches(r#"<script type="module" src="assets/"#)
+            .count();
+        assert_eq!((scripts, files), (1, 1));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_cluster_can_use_up_only_its_own_quota() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::for_test(dir.path());
         std::fs::write(
             dir.path().join("clusters"),
-            "berlin:b\nparis:p\nrome:r\noslo:o\n",
+            "berlin:berlin-secret\nparis:paris-secret\nrome:rome-secret1\noslo:oslo-secret1\n",
         )
         .unwrap();
         config.clusters_file = Some(dir.path().join("clusters"));
@@ -1268,23 +1292,30 @@ mod tests {
             send(&app, request, body).await.status()
         };
         let long = format!(r#"{{"message":"{}"}}"#, "x".repeat(2000));
-        assert_eq!(write("berlin:b", "{").await, StatusCode::BAD_REQUEST);
-        assert_eq!(write("berlin:b", &long).await, StatusCode::OK);
+        assert_eq!(
+            write("berlin:berlin-secret", "{").await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(write("berlin:berlin-secret", &long).await, StatusCode::OK);
         let used_up = StatusCode::TOO_MANY_REQUESTS;
-        assert_eq!(write("berlin:b", "{}").await, used_up);
-        for login in ["paris:p", "u:p", "u:p"] {
+        assert_eq!(write("berlin:berlin-secret", "{}").await, used_up);
+        for login in ["paris:paris-secret", "u:p", "u:p"] {
             assert_eq!(write(login, &long).await, StatusCode::OK);
         }
         // a client that hangs up before the reply
         let all = app.memory.available_permits();
-        let hung_up = tokio::time::timeout(Duration::from_millis(100), write("rome:r", &long));
+        let hung_up = tokio::time::timeout(
+            Duration::from_millis(100),
+            write("rome:rome-secret1", &long),
+        );
         assert!(hung_up.await.is_err());
         assert!(app.memory.available_permits() < all);
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(app.memory.available_permits(), all);
-        assert_eq!(write("rome:r", "{}").await, used_up);
+        assert_eq!(write("rome:rome-secret1", "{}").await, used_up);
         // agents that send at the same time
-        let replies = futures::future::join_all([&long; 4].map(|long| write("oslo:o", long)));
+        let replies =
+            futures::future::join_all([&long; 4].map(|long| write("oslo:oslo-secret1", long)));
         let replies = replies.await;
         assert_eq!(replies.iter().filter(|s| **s == StatusCode::OK).count(), 1);
     }
@@ -1413,7 +1444,7 @@ mod tests {
         let engine = Engine::open(config.clone()).await.unwrap();
         let without = router(engine.clone(), config.clone()).unwrap();
         config.gateway = Some(Gateway {
-            password: "g".into(),
+            password: "gateway-secret".into(),
             header: HeaderName::from_static("x-mo-cluster"),
         });
         let with = router(engine.clone(), config).unwrap();
@@ -1428,25 +1459,31 @@ mod tests {
         };
         let uri = "/api/o/s/_json";
         assert_eq!(
-            send(&with, uri, "gateway:g", &["berlin-3"]).await,
+            send(&with, uri, "gateway:gateway-secret", &["berlin-3"]).await,
             StatusCode::OK
         );
         // the main login has no cluster, whatever the header says
         assert_eq!(send(&with, uri, "u:p", &["paris"]).await, StatusCode::OK);
         for (router, login, names) in [
-            (&without, "gateway:g", &["berlin-3"][..]),
+            (&without, "gateway:gateway-secret", &["berlin-3"][..]),
             (&with, "gateway:x", &["berlin-3"]),
             (&with, "berlin-3:g", &["berlin-3"]),
-            (&with, "gateway:g", &[]),
-            (&with, "gateway:g", &[""]),
-            (&with, "gateway:g", &["paris", "berlin-3"]),
-            (&with, "gateway:g", &["paris, berlin-3"]),
-            (&with, "gateway:g", &["CN=berlin-3"]),
+            (&with, "gateway:gateway-secret", &[]),
+            (&with, "gateway:gateway-secret", &[""]),
+            (&with, "gateway:gateway-secret", &["paris", "berlin-3"]),
+            (&with, "gateway:gateway-secret", &["paris, berlin-3"]),
+            (&with, "gateway:gateway-secret", &["CN=berlin-3"]),
         ] {
             let status = send(router, uri, login, names).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{login} {names:?}");
         }
-        let status = send(&with, "/api/o/_query", "gateway:g", &["berlin-3"]).await;
+        let status = send(
+            &with,
+            "/api/o/_query",
+            "gateway:gateway-secret",
+            &["berlin-3"],
+        )
+        .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
 
         let stream = engine.log_stream("o", "s").unwrap();

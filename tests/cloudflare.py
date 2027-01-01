@@ -91,7 +91,7 @@ def set_secrets():
     }
     with open(f"{app}/.dev.vars", "w") as file:
         file.write("".join(f'{name}="{value}"\n' for name, value in secrets.items()))
-        file.write('MINOBSERVE_CLUSTERS="# all of them\nberlin-3:b\nparis:p"\n')
+        file.write('MINOBSERVE_CLUSTERS="# all of them\nberlin-3:berlin-secret\nparis:paris-secret"\n')
 
 
 written, is_over = 0, False
@@ -153,13 +153,13 @@ try:
     writer.start()
     start([os.environ["BIN"] + "/minobserve-agent"], "agent", more={
         "MINOBSERVE_URL": f"http://127.0.0.1:{PORT}", "MINOBSERVE_USER": "berlin-3",
-        "MINOBSERVE_PASSWORD": "b", "MINOBSERVE_DATA_DIR": f"{work}/queue",
+        "MINOBSERVE_PASSWORD": "berlin-secret", "MINOBSERVE_DATA_DIR": f"{work}/queue",
         "MINOBSERVE_LOGS": f"{work}/app.log", "MINOBSERVE_INTERVAL": "1",
         "MINOBSERVE_SCRAPE": f"http://127.0.0.1:{S3}/minio/v2/metrics/cluster", "MINOBSERVE_SCRAPE_INTERVAL": "2",
     })
     wait_for("the container", containers)
     time.sleep(6)
-    assert call("api/organizations", "berlin-3:b")[0] == 403
+    assert call("api/organizations", "berlin-3:berlin-secret")[0] == 403
     assert call("api/organizations", "admin:secret")[0] == 200
     assert b"minobserve" in call("web/")[1]
     for probe in ("healthz", "writez"):

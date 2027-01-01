@@ -17,7 +17,10 @@ use std::{env, num::NonZeroUsize, path::PathBuf, str::FromStr, time::Duration};
 
 use axum::http::HeaderName;
 
-use crate::remote::Remote;
+use crate::{
+    logins::{is_example, problem_of},
+    remote::Remote,
+};
 
 const MB: u64 = 1 << 20;
 
@@ -86,6 +89,9 @@ fn gateway(user: &str) -> Result<Option<Gateway>, String> {
             None => Ok(None),
         };
     };
+    if let Some(problem) = problem_of(&password) {
+        return Err(format!("MINOBSERVE_GATEWAY_PASSWORD: {problem}"));
+    }
     if user == GATEWAY {
         return Err(format!(
             "MINOBSERVE_USER cannot be {GATEWAY}, the name of the gateway"
@@ -117,6 +123,10 @@ impl Config {
         let sync_delay = if log_on_s3 { 1000 } else { 50 };
         let max_disk: u64 = number("MINOBSERVE_MAX_DISK_MB", 0)?;
         let user = required("MINOBSERVE_USER")?;
+        let password = required("MINOBSERVE_PASSWORD")?;
+        if is_example(&password) {
+            return Err("MINOBSERVE_PASSWORD is that of the example".into());
+        }
         let client_ip_header = var("MINOBSERVE_CLIENT_IP_HEADER").map(|name| {
             let header = name.parse();
             header.map_err(|_| format!("MINOBSERVE_CLIENT_IP_HEADER={name} is not a header"))
@@ -137,7 +147,7 @@ impl Config {
             client_ip_header: client_ip_header.transpose()?,
             max_connections: number::<NonZeroUsize>("MINOBSERVE_MAX_CONNECTIONS", MAX_CONNECTIONS)?,
             user,
-            password: required("MINOBSERVE_PASSWORD")?,
+            password,
             clusters_file: var("MINOBSERVE_CLUSTERS_FILE").map(PathBuf::from),
             clusters: var("MINOBSERVE_CLUSTERS"),
             sync_delay: Duration::from_millis(number("MINOBSERVE_SYNC_DELAY_MS", sync_delay)?),

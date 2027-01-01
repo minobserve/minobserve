@@ -1,5 +1,5 @@
 # The server with its UI on port 5080, and an agent on each node for the logs of all pods.
-# Change both passwords first. Then: kubectl apply -f deploy/k8s.yaml
+# Change both passwords first, since the server does not start with these. Then: kubectl apply -f deploy/k8s.yaml
 # The UI: kubectl -n minobserve port-forward statefulset/minobserve-server 5080
 apiVersion: v1
 kind: Namespace

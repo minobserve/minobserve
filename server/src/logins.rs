@@ -27,14 +27,22 @@ use std::{
 /// How many wrong passwords an address can try at once, and how long it takes until one more.
 const TRIES: u32 = 10;
 const TRY_EVERY: Duration = Duration::from_secs(6);
-/// Addresses beyond these many share one entry, so that they cannot fill the memory.
-const MAX_ADDRESSES: usize = 4096;
+/// A larger IPv6 network can be that of one client, or of many that share it.
+const NETWORK_TRIES: u32 = 100;
+const NETWORK_BITS: u32 = 48;
+/// Who has tried the most recently, so that many addresses cannot fill the memory.
+const MAX_ENTRIES: usize = 4096;
 const REPORT_EVERY: Duration = Duration::from_secs(10);
+/// Nothing limits who guesses the password of a cluster, since that could keep out its agents.
+const MIN_PASSWORD: usize = 12;
+
+/// A network, with the number of its bits.
+type Key = (IpAddr, u32);
 
 #[derive(Default)]
 struct Failed {
-    /// When an address has all its tries again.
-    free_at: HashMap<IpAddr, Instant>,
+    /// When somebody has all tries again.
+    free_at: HashMap<Key, Instant>,
     unreported: u64,
     reported: Option<Instant>,
 }
@@ -43,42 +51,69 @@ struct Failed {
 #[derive(Default)]
 pub struct Attempts(Mutex<Failed>);
 
-/// One client can have all addresses of an IPv6 network.
-pub fn network(address: IpAddr) -> IpAddr {
+/// The first bits of an IPv6 address.
+fn prefix(address: IpAddr, bits: u32) -> IpAddr {
     match address.to_canonical() {
-        IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() >> 64 << 64).into(),
+        IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() >> (128 - bits) << (128 - bits)).into(),
         v4 => v4,
     }
 }
 
-impl Failed {
-    fn key(&self, address: IpAddr) -> IpAddr {
-        let key = network(address);
-        match self.free_at.len() < MAX_ADDRESSES || self.free_at.contains_key(&key) {
-            true => key,
-            false => Ipv6Addr::UNSPECIFIED.into(),
-        }
+/// One client can have all addresses of an IPv6 network.
+pub fn network(address: IpAddr) -> IpAddr {
+    prefix(address, 64)
+}
+
+/// Whose tries count, with how many there are.
+fn keys(address: IpAddr) -> impl Iterator<Item = (Key, u32)> {
+    let has_network = address.to_canonical().is_ipv6();
+    let networks = [(64, TRIES), (NETWORK_BITS, NETWORK_TRIES)];
+    let networks = networks.into_iter().take(1 + usize::from(has_network));
+    networks.map(move |(bits, tries)| ((prefix(address, bits), bits), tries))
+}
+
+/// Whether the password is one that everybody can read.
+pub fn is_example(password: &str) -> bool {
+    password.contains("change-me") || ["ADMIN-PASSWORD", "AGENT-PASSWORD"].contains(&password)
+}
+
+/// What is wrong with the password of a cluster, which no person has to type.
+pub fn problem_of(password: &str) -> Option<String> {
+    if is_example(password) {
+        return Some("the password is that of the example".into());
     }
+    let is_short = password.chars().count() < MIN_PASSWORD;
+    is_short.then(|| format!("a password needs at least {MIN_PASSWORD} characters"))
 }
 
 impl Attempts {
     /// Whether this address has to wait before it can try another password.
     pub fn is_blocked(&self, address: IpAddr) -> bool {
-        let failed = self.0.lock().unwrap();
-        let free_at = failed.free_at.get(&failed.key(address));
-        let limit = Instant::now() + TRY_EVERY * (TRIES - 1);
-        free_at.is_some_and(|free_at| *free_at > limit)
+        let (now, failed) = (Instant::now(), self.0.lock().unwrap());
+        let mut keys = keys(address);
+        keys.any(|(key, tries)| {
+            let limit = now + TRY_EVERY * TRIES / tries * (tries - 1);
+            failed.free_at.get(&key).is_some_and(|free| *free > limit)
+        })
     }
 
     pub fn failed(&self, address: IpAddr) {
         let now = Instant::now();
-        let mut failed = self.0.lock().unwrap();
-        if failed.free_at.len() >= MAX_ADDRESSES {
-            failed.free_at.retain(|_, free_at| *free_at > now);
+        let free_at = &mut self.0.lock().unwrap().free_at;
+        for (key, tries) in keys(address) {
+            if free_at.len() >= MAX_ENTRIES && !free_at.contains_key(&key) {
+                free_at.retain(|_, free| *free > now);
+                // the one with the fewest wrong tries, so that nobody new is kept out
+                let first = free_at.iter().min_by_key(|(_, free)| **free);
+                if let Some(first) = first.map(|(key, _)| *key)
+                    && free_at.len() >= MAX_ENTRIES
+                {
+                    free_at.remove(&first);
+                }
+            }
+            let free = free_at.entry(key).or_insert(now);
+            *free = (*free).max(now) + TRY_EVERY * TRIES / tries;
         }
-        let key = failed.key(address);
-        let free_at = failed.free_at.entry(key).or_insert(now);
-        *free_at = (*free_at).max(now) + TRY_EVERY;
     }
 
     /// Writes to the log, but not for each of many.
@@ -139,32 +174,66 @@ impl Ended {
 mod tests {
     use super::*;
 
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
     #[test]
     fn an_address_gets_few_tries() {
         let attempts = Attempts::default();
-        let (a, b): (IpAddr, IpAddr) = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
+        let (a, b) = (ip("10.0.0.1"), ip("10.0.0.2"));
         for _ in 0..TRIES {
             assert!(!attempts.is_blocked(a));
             attempts.failed(a);
         }
         assert!(attempts.is_blocked(a) && !attempts.is_blocked(b));
-        let v6 = |text: &str| text.parse::<IpAddr>().unwrap();
         for n in 0..TRIES {
-            attempts.failed(v6(&format!("2001:db8::{n}:1")));
+            attempts.failed(ip(&format!("2001:db8::{n}:1")));
         }
-        assert!(attempts.is_blocked(v6("2001:db8::ffff:0:0:1")));
-        assert!(!attempts.is_blocked(v6("2001:db8:0:1::1")));
-        assert!(attempts.is_blocked(v6("::ffff:10.0.0.1")));
+        assert!(attempts.is_blocked(ip("2001:db8::ffff:0:0:1")));
+        assert!(!attempts.is_blocked(ip("2001:db8:0:1::1")));
+        assert!(attempts.is_blocked(ip("::ffff:10.0.0.1")));
     }
 
     #[test]
-    fn many_addresses_need_little_memory() {
+    fn many_addresses_keep_nobody_out() {
         let attempts = Attempts::default();
-        for n in 0..2 * MAX_ADDRESSES as u32 {
-            attempts.failed(IpAddr::V4(n.into()));
+        let mut tries = 0;
+        for n in 0..2 * MAX_ENTRIES {
+            let address = ip(&format!("2001:db8:0:{n:x}::1"));
+            if !attempts.is_blocked(address) {
+                attempts.failed(address);
+                tries += 1;
+            }
         }
-        assert!(attempts.0.lock().unwrap().free_at.len() <= MAX_ADDRESSES + 1);
-        assert!(attempts.is_blocked("99.0.0.1".parse().unwrap()));
+        // one network, whose owner has all of these
+        assert!((NETWORK_TRIES..NETWORK_TRIES + 20).contains(&tries));
+        assert!(!attempts.is_blocked(ip("2001:db8:1::1")));
+
+        let first = ip("10.0.0.1");
+        (0..TRIES).for_each(|_| attempts.failed(first));
+        for n in 0..2 * MAX_ENTRIES as u32 {
+            let address = IpAddr::V4((0x0b00_0000 + n).into());
+            assert!(!attempts.is_blocked(address));
+            attempts.failed(address);
+        }
+        assert!(attempts.0.lock().unwrap().free_at.len() <= MAX_ENTRIES);
+        assert!(!attempts.is_blocked(ip("99.0.0.1")));
+        assert!(attempts.is_blocked(first));
+    }
+
+    #[test]
+    fn short_passwords_have_a_problem() {
+        for password in [
+            "",
+            "secret",
+            "change-me-too",
+            "AGENT-PASSWORD",
+            "elevenchars",
+        ] {
+            assert!(problem_of(password).is_some(), "{password}");
+        }
+        assert!(problem_of("twelve chars").is_none());
     }
 
     #[test]
