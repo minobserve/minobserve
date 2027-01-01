@@ -399,3 +399,42 @@ async fn a_record_from_the_future_does_not_protect_old_ones() {
     let left = search.records(0, 10).await.unwrap();
     assert!(left.iter().map(|r| &r["message"]).eq(["future", "new"]));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_hangs_up_leaves_no_memory_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path());
+    config.sync_delay = Duration::from_millis(300);
+    let engine = Engine::open(config).await.unwrap();
+    let records = json!([{"_timestamp": T0, "message": "x".repeat(10_000)}]);
+    write(&engine, records.clone()).await;
+    let settled = async || {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        engine.memory.load(Ordering::Relaxed)
+    };
+    let one = settled().await;
+    let hung_up = tokio::time::timeout(Duration::from_millis(100), write(&engine, records));
+    assert!(hung_up.await.is_err());
+    assert_eq!(settled().await, 2 * one);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_does_not_make_samples_from_the_future_newer() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(config(dir.path())).await.unwrap();
+    let next_year = (now() - T0) / 60_000_000 + 365 * 1440;
+    for minute in next_year..next_year + 12 {
+        write_metric(&engine, minute..minute + 1).await;
+        engine.flush(&mut None).await.unwrap();
+    }
+    let written = now();
+    let metrics = engine.metrics("o").unwrap();
+    while metrics.compact(1 << 20).await.unwrap() {}
+    let segments = metrics.table.segments();
+    assert!(segments.len() < 12);
+    assert!(
+        segments
+            .iter()
+            .all(|segment| segment.info.age_time() <= written)
+    );
+}

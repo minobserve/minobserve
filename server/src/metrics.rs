@@ -533,7 +533,7 @@ impl Metrics {
             Some(segment) => segment,
             None => {
                 let mut series: Vec<_> = series.iter().map(|(k, s)| (k, s.clone())).collect();
-                Arc::new(self.write(&mut series, bytes as u64).await?)
+                Arc::new(self.write(&mut series, bytes as u64, now()).await?)
             }
         };
         let metadata = [
@@ -571,6 +571,7 @@ impl Metrics {
         &self,
         series: &mut [(&(String, String), Vec<Sample>)],
         raw: u64,
+        saved: i64,
     ) -> Result<Segment> {
         series.sort_unstable_by_key(|(key, _)| *key);
         series
@@ -589,7 +590,7 @@ impl Metrics {
                 .max()
                 .unwrap_or(0),
             raw,
-            saved: Some(now()),
+            saved: Some(saved),
             ..Info::default()
         };
         let batches: Vec<_> = rows.chunks(ROWS).map(to_batch).collect();
@@ -619,7 +620,9 @@ impl Metrics {
             .iter_mut()
             .map(|(k, s)| (k, std::mem::take(s)))
             .collect();
-        let segment = self.write(&mut series, merged_info(&segments).raw).await?;
+        let Info { raw, saved, .. } = merged_info(&segments);
+        let saved = saved.unwrap_or_else(now);
+        let segment = self.write(&mut series, raw, saved).await?;
         let change = Change {
             schema: self.schema()?,
             remove: segments,

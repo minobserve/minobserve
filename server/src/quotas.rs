@@ -39,25 +39,43 @@ impl Quotas {
         }
     }
 
-    fn update(&self, cluster: &str, now: Instant, used: f64) -> f64 {
-        let mut all = self.left.lock().unwrap();
+    /// What the cluster can write at this time.
+    fn refill<'a>(
+        &self,
+        all: &'a mut HashMap<String, Left>,
+        cluster: &str,
+        now: Instant,
+    ) -> &'a mut f64 {
         let left = all.entry(cluster.to_string()).or_insert(Left {
             bytes: self.per_day,
             at: now,
         });
         let more = now.duration_since(left.at).as_secs_f64() / DAY * self.per_day;
-        left.bytes = (left.bytes + more).min(self.per_day) - used;
+        left.bytes = (left.bytes + more).min(self.per_day);
         left.at = now;
-        left.bytes
+        &mut left.bytes
     }
 
     pub fn is_used_up(&self, cluster: &str) -> bool {
-        self.update(cluster, Instant::now(), 0.0) <= 0.0
+        let mut all = self.left.lock().unwrap();
+        *self.refill(&mut all, cluster, Instant::now()) <= 0.0
     }
 
-    /// Counts what has been saved.
-    pub fn add(&self, cluster: &str, bytes: usize) {
-        self.update(cluster, Instant::now(), bytes as f64);
+    /// Counts what is about to be written, if anything is left.
+    pub fn take(&self, cluster: &str, bytes: usize) -> bool {
+        let mut all = self.left.lock().unwrap();
+        let left = self.refill(&mut all, cluster, Instant::now());
+        let has_some = *left > 0.0;
+        if has_some {
+            *left -= bytes as f64;
+        }
+        has_some
+    }
+
+    /// For what could not be written.
+    pub fn give_back(&self, cluster: &str, bytes: usize) {
+        let mut all = self.left.lock().unwrap();
+        *self.refill(&mut all, cluster, Instant::now()) += bytes as f64;
     }
 }
 
@@ -72,12 +90,19 @@ mod tests {
         let quotas = Quotas::new(1000);
         let start = Instant::now();
         let after = |hours: u64| start + Duration::from_secs(hours * 3600);
-        assert_eq!(quotas.update("a", start, 1500.0), -500.0);
-        assert!((quotas.update("a", after(6), 0.0) + 250.0).abs() < 0.1);
-        assert!((quotas.update("a", after(18), 0.0) - 250.0).abs() < 0.1);
-        assert_eq!(quotas.update("a", after(100), 0.0), 1000.0);
-        assert!(!quotas.is_used_up("b"));
-        quotas.add("b", 1000);
-        assert!(quotas.update("b", Instant::now(), 0.0) < 1.0);
+        let mut all = HashMap::new();
+        *quotas.refill(&mut all, "a", start) -= 1500.0;
+        for (hours, left) in [(0, -500.0), (6, -250.0), (18, 250.0), (100, 1000.0)] {
+            assert!((*quotas.refill(&mut all, "a", after(hours)) - left).abs() < 0.1);
+        }
+    }
+
+    #[test]
+    fn only_one_request_can_go_beyond_the_limit() {
+        let quotas = Quotas::new(1000);
+        assert!(quotas.take("a", 5000));
+        assert!(!quotas.take("a", 5000) && quotas.is_used_up("a"));
+        quotas.give_back("a", 5000);
+        assert!(!quotas.is_used_up("a") && quotas.take("a", 1));
     }
 }

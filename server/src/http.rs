@@ -417,20 +417,24 @@ async fn log_out(State(app): State<App>, headers: HeaderMap) -> Response {
     ([(header::SET_COOKIE, cookie)], status).into_response()
 }
 
+/// The reason is only in the log, since this needs no login.
+fn write_status(is_ok: bool) -> Json<Value> {
+    Json(json!({ "status": if is_ok { "ok" } else { "writes fail" } }))
+}
+
 /// Whether the server runs. While writes fail, it still does, and a restart would not help.
 async fn health(State(app): State<App>) -> Json<Value> {
-    // the reason is only in the log, since this needs no login
-    let is_ok = app.engine.write_error().is_none();
-    Json(json!({ "status": if is_ok { "ok" } else { "writes fail" } }))
+    write_status(app.engine.write_error().is_none())
 }
 
 /// Whether the last write has worked.
 async fn ready(State(app): State<App>) -> Response {
-    let status = match app.engine.write_error() {
-        Some(_) => StatusCode::SERVICE_UNAVAILABLE,
-        None => StatusCode::OK,
+    let is_ok = app.engine.write_error().is_none();
+    let status = match is_ok {
+        true => StatusCode::OK,
+        false => StatusCode::SERVICE_UNAVAILABLE,
     };
-    (status, health(State(app)).await).into_response()
+    (status, write_status(is_ok)).into_response()
 }
 
 /// Keeps the UI out of the frames of other sites, and browsers from guessing types.
@@ -502,10 +506,15 @@ impl From<Refused> for Failure {
     }
 }
 
+fn has_no_quota() -> Failure {
+    let message = "This cluster has written too much today. Send it again later";
+    Failure(StatusCode::TOO_MANY_REQUESTS, message.into())
+}
+
 /// What is about to be written.
 struct Written {
     bytes: usize,
-    _reserved: Reserved,
+    reserved: Reserved,
 }
 
 impl App {
@@ -563,8 +572,7 @@ impl App {
     ) -> Result<(T, Written), Failure> {
         let quota = self.quotas.as_ref().zip(login.cluster());
         if quota.is_some_and(|(quotas, cluster)| quotas.is_used_up(cluster)) {
-            let message = "This cluster has written too much today. Send it again later";
-            return Err(Failure(StatusCode::TOO_MANY_REQUESTS, message.into()));
+            return Err(has_no_quota());
         }
         let (body, reserved) = self.read(login, body).await?;
         let own = reserved.share.parsers.clone().acquire_owned().await;
@@ -578,8 +586,8 @@ impl App {
             .await
             .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let (value, bytes) = parsed?;
-        let _reserved = self.reserve(login, bytes)?;
-        Ok((value, Written { bytes, _reserved }))
+        let reserved = self.reserve(login, bytes)?;
+        Ok((value, Written { bytes, reserved }))
     }
 }
 
@@ -637,14 +645,24 @@ async fn write(
     data: Data,
     written: Written,
 ) -> Result<Kept, Failure> {
-    let (app, login, org) = (app.clone(), login.clone(), clean_name(org));
-    // it goes on without the client, so that hanging up does not get around the quota
+    let (app, org) = (app.clone(), clean_name(org));
+    let Written { bytes, reserved } = written;
+    // others of the cluster may have used it up since this request began
+    let quota = app.quotas.clone().zip(login.cluster().map(str::to_string));
+    if quota
+        .as_ref()
+        .is_some_and(|(quotas, cluster)| !quotas.take(cluster, bytes))
+    {
+        return Err(has_no_quota());
+    }
+    // it goes on without the client, which must not get around the limits by hanging up
     let writing = tokio::spawn(async move {
-        let kept = app.engine.write(org, data).await?;
-        if let Some((quotas, cluster)) = app.quotas.as_ref().zip(login.cluster()) {
-            quotas.add(cluster, written.bytes);
+        let result = app.engine.write(org, data).await;
+        if let Some((quotas, cluster)) = quota.filter(|_| result.is_err()) {
+            quotas.give_back(&cluster, bytes);
         }
-        Ok(kept)
+        drop(reserved);
+        result
     });
     let result = writing.await.unwrap_or_else(|e| Err(e.to_string()));
     result.map_err(|e| Failure(StatusCode::SERVICE_UNAVAILABLE, e))
@@ -1210,7 +1228,11 @@ mod tests {
     async fn a_cluster_can_use_up_only_its_own_quota() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::for_test(dir.path());
-        std::fs::write(dir.path().join("clusters"), "berlin:b\nparis:p\nrome:r\n").unwrap();
+        std::fs::write(
+            dir.path().join("clusters"),
+            "berlin:b\nparis:p\nrome:r\noslo:o\n",
+        )
+        .unwrap();
         config.clusters_file = Some(dir.path().join("clusters"));
         config.cluster_quota = Some(1000);
         config.sync_delay = Duration::from_millis(300);
@@ -1231,10 +1253,17 @@ mod tests {
             assert_eq!(write(login, &long).await, StatusCode::OK);
         }
         // a client that hangs up before the reply
+        let all = app.memory.available_permits();
         let hung_up = tokio::time::timeout(Duration::from_millis(100), write("rome:r", &long));
         assert!(hung_up.await.is_err());
+        assert!(app.memory.available_permits() < all);
         tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(app.memory.available_permits(), all);
         assert_eq!(write("rome:r", "{}").await, used_up);
+        // agents that send at the same time
+        let replies = futures::future::join_all([&long; 4].map(|long| write("oslo:o", long)));
+        let replies = replies.await;
+        assert_eq!(replies.iter().filter(|s| **s == StatusCode::OK).count(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
