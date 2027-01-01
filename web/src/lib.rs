@@ -79,6 +79,18 @@ fn App() -> impl IntoView {
     }
 }
 
+/// The license wants everyone who uses a changed server to get its source. Whoever changes it sets
+/// `MINOBSERVE_SOURCE` for the build.
+const SOURCE: &str = match option_env!("MINOBSERVE_SOURCE") {
+    Some(url) => url,
+    None => "https://github.com/minobserve/minobserve",
+};
+
+#[component]
+pub fn SourceLink() -> impl IntoView {
+    view! { <a class="source" href=SOURCE target="_blank" rel="noreferrer">"Source code (AGPL-3.0)"</a> }
+}
+
 #[component]
 fn Main(orgs: Vec<api::Org>) -> impl IntoView {
     let state = state();
@@ -132,5 +144,6 @@ fn Main(orgs: Vec<api::Org>) -> impl IntoView {
                 Page::Metrics => view! { <Metrics /> }.into_any(),
             }}
         </main>
+        <footer><SourceLink /></footer>
     }
 }

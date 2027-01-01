@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{env, path::PathBuf, str::FromStr, time::Duration};
+use std::{env, num::NonZeroUsize, path::PathBuf, str::FromStr, time::Duration};
 
 use axum::http::HeaderName;
 
@@ -33,6 +33,8 @@ pub struct Gateway {
     pub header: HeaderName,
 }
 
+const MAX_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub addr: String,
@@ -42,6 +44,9 @@ pub struct Config {
     /// A file with the logins of the clusters that can only write.
     pub clusters_file: Option<PathBuf>,
     pub gateway: Option<Gateway>,
+    /// Where a proxy in front of the server puts the address of the client.
+    pub client_ip_header: Option<HeaderName>,
+    pub max_connections: NonZeroUsize,
     /// How long a write waits for others to share its fsync.
     pub sync_delay: Duration,
     /// How much may be only in memory and the log before it is written to files.
@@ -64,7 +69,7 @@ fn number<T: FromStr>(name: &str, default: T) -> Result<T, String> {
     match var(name) {
         Some(value) => value
             .parse()
-            .map_err(|_| format!("{name}={value} is not a number")),
+            .map_err(|_| format!("{name}={value} is not a valid number")),
         None => Ok(default),
     }
 }
@@ -107,6 +112,10 @@ impl Config {
         let sync_delay = if log_on_s3 { 1000 } else { 50 };
         let max_disk: u64 = number("MINOBSERVE_MAX_DISK_MB", 0)?;
         let user = required("MINOBSERVE_USER")?;
+        let client_ip_header = var("MINOBSERVE_CLIENT_IP_HEADER").map(|name| {
+            let header = name.parse();
+            header.map_err(|_| format!("MINOBSERVE_CLIENT_IP_HEADER={name} is not a header"))
+        });
         Ok(Self {
             addr: format!(
                 "{}:{}",
@@ -117,6 +126,8 @@ impl Config {
                 .unwrap_or("./data/".into())
                 .into(),
             gateway: gateway(&user)?,
+            client_ip_header: client_ip_header.transpose()?,
+            max_connections: number::<NonZeroUsize>("MINOBSERVE_MAX_CONNECTIONS", MAX_CONNECTIONS)?,
             user,
             password: required("MINOBSERVE_PASSWORD")?,
             clusters_file: var("MINOBSERVE_CLUSTERS_FILE").map(PathBuf::from),
@@ -141,6 +152,8 @@ impl Config {
             password: "p".into(),
             clusters_file: None,
             gateway: None,
+            client_ip_header: None,
+            max_connections: MAX_CONNECTIONS,
             sync_delay: Duration::ZERO,
             memory_limit: 16 << 20,
             flush_interval: Duration::from_secs(600),

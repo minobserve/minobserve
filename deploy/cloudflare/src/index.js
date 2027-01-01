@@ -4,6 +4,7 @@
 import { DurableObject } from "cloudflare:workers";
 
 const PORT = 5080;
+const CLIENT_IP = "x-mo-client-ip";
 // Longer than the 10 minutes after which the server has moved its log to the tables.
 const IDLE_MS = 15 * 60 * 1000;
 const START_MS = 60 * 1000;
@@ -26,6 +27,7 @@ function settings(env) {
 		...(env.CLUSTERS && { CLUSTERS: env.CLUSTERS }),
 		MINOBSERVE_PORT: String(PORT),
 		MINOBSERVE_S3_LOG: "1",
+		MINOBSERVE_CLIENT_IP_HEADER: CLIENT_IP,
 	};
 }
 
@@ -65,8 +67,10 @@ export class Server extends DurableObject {
 		const url = new URL(request.url);
 		url.protocol = "http:";
 		url.host = "server";
+		const inner = new Request(url, request);
+		inner.headers.set(CLIENT_IP, request.headers.get("CF-Connecting-IP") ?? "");
 		try {
-			return await container.getTcpPort(PORT).fetch(new Request(url, request));
+			return await container.getTcpPort(PORT).fetch(inner);
 		} catch (error) {
 			console.error("The server does not reply:", error);
 			return unavailable("The server does not reply");
@@ -140,7 +144,7 @@ export class Server extends DurableObject {
 	}
 }
 
-const PATHS = /^\/($|web($|\/)|api\/|auth\/login$|config\/logout$|healthz$)/;
+const PATHS = /^\/($|web($|\/)|api\/|auth\/login$|config\/logout$|(health|write)z$)/;
 
 export default {
 	async fetch(request, env) {

@@ -2389,6 +2389,8 @@ dependencies = [
  "chrono",
  "futures",
  "hmac",
+ "hyper",
+ "hyper-util",
  "lance-core",
  "lance-encoding",
  "lance-file",
