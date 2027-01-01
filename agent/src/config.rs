@@ -1,5 +1,7 @@
 use std::{collections::BTreeMap, env, path::PathBuf, str::FromStr, time::Duration};
 
+use ureq::http::Uri;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     /// The server with its organization, such as `http://server:5080/api/default`.
@@ -64,14 +66,16 @@ fn pair(first: &str, second: &str) -> Result<Option<(String, String)>, String> {
     }
 }
 
+/// Reads it like the HTTP client, which could otherwise fail only later, and then forever.
 fn check_url(name: &str, url: &str) -> Result<(), String> {
-    let hosts = ["http://", "https://"].map(|scheme| url.strip_prefix(scheme));
-    match hosts.into_iter().flatten().any(|host| !host.is_empty()) {
-        true => Ok(()),
-        false => Err(format!(
-            "{name}={url} has to start with http:// or https://"
-        )),
-    }
+    let uri: Option<Uri> = url.parse().ok();
+    let is_valid = uri.is_some_and(|uri| {
+        matches!(uri.scheme_str(), Some("http" | "https"))
+            && uri.host().is_some_and(|host| !host.is_empty())
+    });
+    is_valid.then_some(()).ok_or(format!(
+        "{name}={url} has to be an address like https://example.com:5080"
+    ))
 }
 
 impl Config {
@@ -99,6 +103,11 @@ impl Config {
             scrape_interval: Duration::from_secs(number("MINOBSERVE_SCRAPE_INTERVAL", 60)?.max(1)),
             labels: labels("MINOBSERVE_LABELS")?,
         };
+        let address = format!("{}/{}/_json", config.url, config.stream);
+        check_url(
+            "The address from MINOBSERVE_URL, _ORG and _STREAM",
+            &address,
+        )?;
         for target in &config.scrape {
             check_url("MINOBSERVE_SCRAPE", target)?;
         }
@@ -144,6 +153,35 @@ impl Config {
             system: None,
             scrape_interval: Duration::ZERO,
             labels: BTreeMap::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_addresses_of_servers_are_urls() {
+        for url in [
+            "http://a",
+            "https://example.com:5080/x",
+            "http://10.0.0.1:5080",
+            "http://[::1]:5080",
+        ] {
+            assert_eq!(check_url("A", url), Ok(()));
+        }
+        for url in [
+            "example.com",
+            "example.com:5080",
+            "ftp://a",
+            "https://",
+            "https:///logs",
+            "http://:5080",
+            "https://example .com",
+            "http://a:b",
+        ] {
+            assert!(check_url("A", url).is_err(), "{url}");
         }
     }
 }
