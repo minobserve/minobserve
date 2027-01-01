@@ -22,7 +22,7 @@ use std::{
 };
 
 use buffer::{Buffer, Header, Kind};
-use config::Config;
+use config::{Config, host, public_url};
 use delivery::{Delivery, Refused};
 use files::Collector;
 use http::Client;
@@ -97,20 +97,16 @@ fn collect_metrics(config: &Config, buffer: &Buffer, client: &Client) {
             requests.add(Some(&text), &labels, records::now() / 1000);
         }
         for url in &config.scrape {
-            let host = url
-                .split("://")
-                .last()
-                .and_then(|rest| rest.split('/').next());
             let mut labels = config.labels.clone();
-            labels.insert("instance".into(), host.unwrap_or(url).into());
+            labels.insert("instance".into(), host(url));
             let reply = client.scrape(url);
             if let Err(error) = &reply {
-                eprintln!("{url}: {error}");
+                eprintln!("{}: {error}", public_url(url));
             }
             let time = records::now() / 1000;
             let failed = requests.add(reply.ok().as_deref(), &labels, time);
             if failed > 0 {
-                eprintln!("{url}: {failed} lines cannot be read");
+                eprintln!("{}: {failed} lines cannot be read", public_url(url));
             }
         }
         waiting.extend(requests.bodies());
@@ -169,6 +165,21 @@ fn send(buffer: &Buffer, delivery: &Delivery) {
     }
 }
 
+/// The agent keeps each log file open, so that it can read the rest of one that is deleted.
+fn allow_open_files() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the pointers are to a struct of this function
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 {
+            limit.rlim_cur = limit.rlim_max;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+        }
+    }
+}
+
 extern "C" fn stop(_: libc::c_int) {
     // SAFETY: allowed in signal handlers. What is not on the disk yet is read again.
     unsafe { libc::_exit(0) }
@@ -198,7 +209,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let client = Client::new(&config)?;
     let refused = Refused::new(config.data_dir.join("refused"), config.max_disk / 16);
     let delivery = Delivery::new(&client, &refused);
-    println!("Sending to {}", config.url);
+    println!("Sending to {}", public_url(&config.url));
+    allow_open_files();
     // a panic must not leave the agent half alive
     panic::set_hook(Box::new(|info| {
         eprintln!("{info}");
