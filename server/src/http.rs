@@ -608,8 +608,15 @@ async fn write_metrics(
             Some(cluster) => metrics::set_cluster(&body, cluster)?,
             None => body,
         };
-        let chunk = metrics::parse(&body)?;
-        let bytes = chunk.bytes;
+        let chunk = match sender.cluster() {
+            Some(_) => metrics::parse_marked(&body)?,
+            None => metrics::parse(&body)?,
+        };
+        // the body stays in the memory until it is in the log
+        let bytes = chunk.bytes + body.len();
+        if bytes > MAX_CHUNK {
+            return Err(Refused::TooLarge);
+        }
         Ok(((chunk, body), bytes))
     };
     let ((chunk, body), _reserved) = app.parse(&login, body, parse).await?;

@@ -142,13 +142,13 @@ enum Part {
 }
 
 /// Refuses a series with too many labels before they take memory and time.
-fn check_labels(mut series: &[u8]) -> std::result::Result<(), Refused> {
+fn check_labels(mut series: &[u8], max: usize) -> std::result::Result<(), Refused> {
     let invalid = |_| Refused::Invalid("The body is no remote write request".to_string());
     let mut count = 0;
     while !series.is_empty() {
         let (tag, wire_type) = decode_key(&mut series).map_err(invalid)?;
         count += usize::from(tag == 1);
-        if count > MAX_LABELS {
+        if count > max {
             let message = format!("A series has more than {MAX_LABELS} labels");
             return Err(Refused::Invalid(message));
         }
@@ -157,9 +157,36 @@ fn check_labels(mut series: &[u8]) -> std::result::Result<(), Refused> {
     Ok(())
 }
 
+/// What a request can have at most.
+struct Limits {
+    /// After decompression.
+    size: usize,
+    /// In one series.
+    part: usize,
+    labels: usize,
+}
+
+const REQUEST: Limits = Limits {
+    size: MAX_SIZE,
+    part: MAX_PART,
+    labels: MAX_LABELS,
+};
+/// With the name of the cluster, which the server has added to each series.
+const MARKED: Limits = Limits {
+    size: MAX_CHUNK,
+    part: MAX_PART + 1024,
+    labels: MAX_LABELS + 1,
+};
+/// What the log has was accepted, maybe by an older version, and so must never be refused.
+const SAVED: Limits = Limits {
+    size: usize::MAX,
+    part: usize::MAX,
+    labels: usize::MAX,
+};
+
 fn each_part(
     mut bytes: &[u8],
-    max_part: usize,
+    limits: &Limits,
     mut add: impl FnMut(Part) -> std::result::Result<(), Refused>,
 ) -> std::result::Result<(), Refused> {
     let invalid = |e: prost::DecodeError| {
@@ -177,12 +204,11 @@ fn each_part(
             .and_then(|length| bytes.split_at_checked(length))
             .ok_or_else(|| Refused::Invalid("The body ends too early".to_string()))?;
         bytes = rest;
-        if part.len() > max_part {
+        if part.len() > limits.part {
             return Err(Refused::TooLarge);
         }
-        // the log has what was accepted, maybe by an older version
-        if tag == 1 && max_part < usize::MAX {
-            check_labels(part)?;
+        if tag == 1 {
+            check_labels(part, limits.labels)?;
         }
         add(match tag {
             1 => Part::Series(proto::TimeSeries::decode(part).map_err(invalid)?),
@@ -195,9 +221,9 @@ fn each_part(
 /// Marks the series of a remote write request as those of a cluster. What a series had there gets
 /// another name, as Prometheus does it.
 pub fn set_cluster(body: &[u8], cluster: &str) -> std::result::Result<Vec<u8>, Refused> {
-    let bytes = decompress(body, MAX_SIZE)?;
+    let bytes = decompress(body, REQUEST.size)?;
     let mut out = Vec::with_capacity(bytes.len());
-    each_part(&bytes, MAX_PART, |part| {
+    each_part(&bytes, &REQUEST, |part| {
         match part {
             Part::Series(mut series) => {
                 mark(&mut series, cluster);
@@ -238,19 +264,23 @@ fn mark(series: &mut proto::TimeSeries, cluster: &str) {
 
 /// Reads the body of a remote write request.
 pub fn parse(body: &[u8]) -> std::result::Result<Chunk, Refused> {
-    // a cluster's name makes it larger than what the client sent
-    parse_within(body, MAX_CHUNK, MAX_PART + 1024)
+    parse_within(body, &REQUEST, MAX_CHUNK)
 }
 
-/// Reads what the log has, which was accepted and so must never be refused.
+/// Reads what [`set_cluster`] returned.
+pub fn parse_marked(body: &[u8]) -> std::result::Result<Chunk, Refused> {
+    parse_within(body, &MARKED, MAX_CHUNK)
+}
+
+/// Reads what the log has.
 pub fn parse_saved(body: &[u8]) -> std::result::Result<Chunk, Refused> {
-    parse_within(body, usize::MAX, usize::MAX)
+    parse_within(body, &SAVED, usize::MAX)
 }
 
-fn parse_within(body: &[u8], max: usize, max_part: usize) -> std::result::Result<Chunk, Refused> {
-    let bytes = decompress(body, max)?;
+fn parse_within(body: &[u8], limits: &Limits, max: usize) -> std::result::Result<Chunk, Refused> {
+    let bytes = decompress(body, limits.size)?;
     let mut chunk = Chunk::default();
-    each_part(&bytes, max_part, |part| {
+    each_part(&bytes, limits, |part| {
         chunk.add(part);
         match chunk.bytes > max {
             true => Err(Refused::TooLarge),
@@ -831,7 +861,7 @@ mod tests {
     fn small_requests_cannot_need_much_memory() {
         let is_refused = |bytes: &[u8]| {
             let body = compress(bytes);
-            let marked = set_cluster(&body, "berlin").and_then(|body| parse(&body));
+            let marked = set_cluster(&body, "berlin").and_then(|body| parse_marked(&body));
             for result in [parse(&body), marked] {
                 match result {
                     Err(Refused::TooLarge) => {}
@@ -848,6 +878,10 @@ mod tests {
         let mut large = vec![0x0a, 0x80, 0x80, 0x80, 0x04];
         large.extend(b"\x0a\x00".repeat(4 << 20));
         assert!(is_refused(&large));
+        // the limit is for what the client sent, with any login
+        let long = [&b"\x2a\x80\x80\x40"[..], &b"x".repeat(1 << 20)].concat();
+        assert!(!is_refused(&long.repeat(31)));
+        assert!(is_refused(&long.repeat(32)));
         // what was accepted before there were limits can still be read
         let saved = parse_saved(&compress(&series.repeat(1 << 20))).unwrap();
         assert_eq!(saved.series.len(), 1 << 20);
@@ -880,6 +914,13 @@ mod tests {
         let marked = set_cluster(&sent, "berlin").unwrap();
         let length = |body: &[u8]| snap::raw::decompress_len(body).unwrap();
         assert!(length(&marked) < length(&sent) + 10_000);
+
+        // the label that the server adds does not count
+        for (count, is_ok) in [(MAX_LABELS, true), (MAX_LABELS + 1, false)] {
+            let sent = body((0..count).map(|n| label(format!("l{n:04}"))).collect());
+            let marked = set_cluster(&sent, "berlin").and_then(|body| parse_marked(&body));
+            assert_eq!((parse(&sent).is_ok(), marked.is_ok()), (is_ok, is_ok));
+        }
 
         let empty = body(vec![proto::Label::default(); 1_000_000]);
         for refused in [set_cluster(&empty, "berlin").err(), parse(&empty).err()] {
