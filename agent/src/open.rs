@@ -3,7 +3,7 @@
 
 use std::{
     ffi::{CStr, CString, OsStr, OsString},
-    fs::File,
+    fs::{File, Metadata},
     io,
     os::{
         fd::{AsRawFd, FromRawFd},
@@ -55,6 +55,21 @@ pub fn open(path: &Path) -> io::Result<File> {
     open_trusting(path, &[0, user])
 }
 
+/// Whether this is a file that the links to it may lead to.
+fn check(metadata: &Metadata, owners: &[u32], trusted: &[u32]) -> io::Result<()> {
+    if !metadata.is_file() {
+        return Err(io::Error::other("not a file"));
+    }
+    let is_bad = |owner: &&u32| !trusted.contains(owner) && **owner != metadata.uid();
+    match owners.iter().find(is_bad) {
+        Some(owner) => {
+            let message = format!("user {owner} made a link to this file of another user");
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, message))
+        }
+        None => Ok(()),
+    }
+}
+
 /// Takes one part of the path at a time, so that nobody can exchange one after the check.
 fn open_trusting(path: &Path, trusted: &[u32]) -> io::Result<File> {
     let mut left: Vec<OsString> = parts(path).collect();
@@ -70,17 +85,12 @@ fn open_trusting(path: &Path, trusted: &[u32]) -> io::Result<File> {
             owners.push(metadata.uid());
             left.extend(parts(&read_link(&next)?));
         } else if left.is_empty() {
+            // before it is opened, since that alone can change something, such as for a device
+            check(&metadata, &owners, trusted)?;
             // does not wait for the other side of a pipe
             let file = open_at(dir.as_ref(), &name, libc::O_RDONLY | libc::O_NONBLOCK)?;
-            let metadata = file.metadata()?;
-            if !metadata.is_file() {
-                return Err(io::Error::other("not a file"));
-            }
-            let is_bad = |owner: &&u32| !trusted.contains(owner) && **owner != metadata.uid();
-            if let Some(owner) = owners.iter().find(is_bad) {
-                let message = format!("user {owner} made a link to this file of another user");
-                return Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
-            }
+            // it may be another one by now
+            check(&file.metadata()?, &owners, trusted)?;
             return Ok(file);
         } else {
             dir = Some(next);

@@ -66,23 +66,21 @@ fn clean_name(name: &str) -> String {
 /// Gives another name to each field that would become one of these on the server, which also joins
 /// the names of nested fields.
 fn rename(prefix: &str, record: &mut Map<String, Value>, names: &[String]) {
-    let mut taken = vec![];
-    for (name, value) in record.iter_mut() {
-        let clean = format!("{prefix}{}", clean_name(name));
-        match value {
-            Value::Object(nested) => rename(&format!("{clean}_"), nested, names),
-            _ if names.contains(&clean) => taken.push((name.clone(), clean)),
-            _ => {}
-        }
-    }
-    for (name, mut clean) in taken {
+    let clean = |name: &str| format!("{prefix}{}", clean_name(name));
+    let is_taken = |name: &&String| names.contains(&clean(name));
+    let taken: Vec<_> = record.keys().filter(is_taken).cloned().collect();
+    for name in taken {
         let mut new = name.clone();
-        while names.contains(&clean) || record.contains_key(&new) {
+        while names.contains(&clean(&new)) || record.contains_key(&new) {
             new.push('_');
-            clean.push('_');
         }
         let value = record.remove(&name).unwrap_or_default();
         record.insert(new, value);
+    }
+    for (name, value) in record {
+        if let Value::Object(nested) = value {
+            rename(&format!("{}_", clean(name)), nested, names);
+        }
     }
 }
 
@@ -98,11 +96,12 @@ pub fn write(
         true => serde_json::from_str(&message).unwrap_or_default(),
         false => Map::new(),
     };
-    // with one for the stream and one for the time, which can both have to be there twice
-    let count = record.len() + labels.len() + 4;
+    // with one for the stream and one for the time
+    let count = record.len() + labels.len() + 2;
     if !record.is_empty() && count <= MAX_FIELDS {
         let mut names: Vec<_> = labels.keys().map(|name| clean_name(name)).collect();
         names.extend(stream.map(|_| "stream".into()));
+        names.push("_timestamp".into());
         rename("", &mut record, &names);
     } else {
         record.clear();
@@ -112,9 +111,7 @@ pub fn write(
     let labels = labels.chain(stream.map(|stream| ("stream", stream)));
     let labels = labels.map(|(name, value)| (name, Value::from(value)));
     for (name, value) in labels.chain([("_timestamp", time)]) {
-        if let Some(own) = record.insert(name.into(), value) {
-            record.insert(format!("{name}_"), own);
-        }
+        record.insert(name.into(), value);
     }
     serde_json::to_writer(&mut *out, &record).expect("a map of JSON values can be written");
     out.push(b'\n');
@@ -251,6 +248,36 @@ mod tests {
             assert_eq!(has("my_node"), 1, "{line}");
             assert!(all.iter().any(|(_, value)| value.as_i64() == Some(1)));
         }
+    }
+
+    #[test]
+    fn a_label_takes_the_place_of_no_field() {
+        for (line, renamed, value) in [
+            (r#"{"node":1,"node_":"keep"}"#, "node__", Value::from(1)),
+            (
+                r#"{"node":{"id":"a"},"node_":"keep"}"#,
+                "node__",
+                serde_json::json!({"id": "a"}),
+            ),
+            (
+                r#"{"node":{},"node_":"keep"}"#,
+                "node__",
+                Value::Object(Map::new()),
+            ),
+        ] {
+            let record = &read(line, true, false).0[0];
+            assert_eq!(record["node"], "a");
+            assert_eq!(
+                (&record["node_"], &record[renamed]),
+                (&"keep".into(), &value)
+            );
+        }
+        let times = r#"{"_timestamp":1,"_timestamp_":2}"#;
+        let record = &read(times, true, false).0[0];
+        assert_eq!(
+            (&record["_timestamp_"], &record["_timestamp__"]),
+            (&2.into(), &1.into())
+        );
     }
 
     #[test]
