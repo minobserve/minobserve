@@ -75,6 +75,16 @@ pub enum Data {
     },
 }
 
+impl Data {
+    /// How large the records are, before compression.
+    pub fn size(&self) -> usize {
+        match self {
+            Self::Logs { chunk, .. } => chunk.bytes,
+            Self::Metrics { chunk, .. } => chunk.bytes,
+        }
+    }
+}
+
 /// Shows that a write is safe, and where.
 #[derive(Clone, Copy)]
 #[allow(

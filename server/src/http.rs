@@ -506,12 +506,6 @@ fn has_no_quota() -> Failure {
     Failure(StatusCode::TOO_MANY_REQUESTS, message.into())
 }
 
-/// What is about to be written.
-struct Written {
-    bytes: usize,
-    reserved: Reserved,
-}
-
 impl App {
     fn share(&self, login: &Login) -> Arc<Share> {
         let mut shares = self.shares.lock().unwrap();
@@ -564,7 +558,7 @@ impl App {
         login: &Login,
         body: Body,
         parse: impl FnOnce(Vec<u8>) -> Result<(T, usize), Refused> + Send + 'static,
-    ) -> Result<(T, Written), Failure> {
+    ) -> Result<(T, Reserved), Failure> {
         let quota = self.quotas.as_ref().zip(login.cluster());
         if quota.is_some_and(|(quotas, cluster)| quotas.is_used_up(cluster)) {
             return Err(has_no_quota());
@@ -581,8 +575,7 @@ impl App {
             .await
             .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let (value, bytes) = parsed?;
-        let reserved = self.reserve(login, bytes)?;
-        Ok((value, Written { bytes, reserved }))
+        Ok((value, self.reserve(login, bytes)?))
     }
 }
 
@@ -598,13 +591,13 @@ async fn write_logs(
         let bytes = chunk.bytes;
         Ok(((chunk, failed), bytes))
     };
-    let ((chunk, failed), written) = app.parse(&login, body, parse).await?;
+    let ((chunk, failed), reserved) = app.parse(&login, body, parse).await?;
     let stream = clean_name(&stream);
     let count = chunk.rows.len();
     let status = json!([{ "name": stream, "successful": count, "failed": failed }]);
     if count > 0 {
         let data = Data::Logs { stream, chunk };
-        let _: Kept = write(&app, &login, &org, data, written).await?;
+        let _: Kept = write(&app, &login, &org, data, reserved).await?;
     }
     Ok(Json(json!({ "code": 200, "status": status })))
 }
@@ -633,9 +626,9 @@ async fn write_metrics(
         }
         Ok(((chunk, body), bytes))
     };
-    let ((chunk, body), written) = app.parse(&login, body, parse).await?;
+    let ((chunk, body), reserved) = app.parse(&login, body, parse).await?;
     let data = Data::Metrics { chunk, body };
-    let _: Kept = write(&app, &login, &org, data, written).await?;
+    let _: Kept = write(&app, &login, &org, data, reserved).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -645,10 +638,10 @@ async fn write(
     login: &Login,
     org: &str,
     data: Data,
-    written: Written,
+    reserved: Reserved,
 ) -> Result<Kept, Failure> {
     let (app, org) = (app.clone(), clean_name(org));
-    let Written { bytes, reserved } = written;
+    let bytes = data.size();
     // others of the cluster may have used it up since this request began
     let quota = app.quotas.clone().zip(login.cluster().map(str::to_string));
     if quota
