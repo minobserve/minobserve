@@ -146,7 +146,8 @@ To make one:
 3. A workflow builds it all and then waits for an approval. Give it after CI has passed on `main`. The images
    are at `ghcr.io` from then on. If the workflows on `main` have changed since the merge, GitHub can refuse the
    draft. The job then stops before the images, and says what an admin has to run.
-4. Check the draft of the release, and publish it. This creates the tag, which only admins can do.
+4. When that job has passed, check the draft of the release, and publish it. Before, it has no archives.
+   Publishing creates the tag, which only admins can do.
 
 Without the workflow, `./version.py prepare VERSION` makes the same changes for a pull request of your own.
 

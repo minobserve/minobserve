@@ -102,10 +102,10 @@ jobs:
           case $found in
             "")
               create=(gh release create "v$VERSION" --draft --target "$GITHUB_SHA" "--prerelease=$trial"
-                --title "$VERSION" --notes "Not complete yet: do not publish")
-              "${create[@]}" || {
+                --title "$VERSION" --notes-file - --repo "$GITHUB_REPOSITORY")
+              "${create[@]}" <notes.md || {
                 echo "::error::If main has other workflows by now, an admin has to run this, and then this job again:"
-                echo "${create[*]@Q} --repo $GITHUB_REPOSITORY"
+                echo "git fetch origin && git checkout $GITHUB_SHA && ./version.py notes $VERSION | ${create[*]@Q}"
                 exit 1
               } ;;
             "true $GITHUB_SHA") echo "Goes on with the draft of an earlier try" ;;
@@ -152,6 +152,5 @@ jobs:
           subject-name: ${{ env.IMAGES }}/minobserve-server
           subject-digest: ${{ steps.images.outputs.server_s3 }}
           push-to-registry: true
-      - run: |
-          gh release upload "v$VERSION" --clobber out/*
-          gh release edit "v$VERSION" --draft --notes-file notes.md
+      # an edit of the draft could be refused like its creation, so the archives show that it is complete
+      - run: gh release upload "v$VERSION" --clobber out/*
