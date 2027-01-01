@@ -3,7 +3,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Mutex,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use base64::{Engine, prelude::BASE64_STANDARD};
@@ -20,6 +20,14 @@ use ureq::{
 };
 
 use crate::{buffer::Kind, config::Config};
+
+/// How long the server may take: it gives up a second per 16 KB after the first minute, and then
+/// there is still time for its reply.
+const TIMEOUT: Duration = Duration::from_secs(90);
+const MIN_SPEED: usize = 16 << 10;
+/// What fails only after this time may work in smaller parts.
+const SLOW: Duration = Duration::from_secs(50);
+const MIN_PART: usize = 64 << 10;
 
 /// What a target may reply at most.
 const MAX_REPLY: u64 = 32 << 20;
@@ -171,13 +179,19 @@ impl Client {
         if let Some(login) = &self.login {
             request = request.header("Authorization", login);
         }
-        let later = |e: ureq::Error| Failure::Later(e.to_string());
+        let start = Instant::now();
+        let later = |e: ureq::Error| failure_after(start.elapsed(), body.len(), e.to_string());
+        let timeout = TIMEOUT + Duration::from_secs((body.len() / MIN_SPEED) as u64);
+        let request = request.config().timeout_global(Some(timeout)).build();
         let mut reply = request.send(body).map_err(later)?;
         let status = reply.status();
         let text = reply.body_mut().read_to_string().map_err(later)?;
         match is_saved(kind, status, &text) {
             true => Ok(()),
-            false => Err(failure(status, &text)),
+            false => Err(match failure(status, &text) {
+                Failure::Later(message) => failure_after(start.elapsed(), body.len(), message),
+                failure => failure,
+            }),
         }
     }
 
@@ -212,6 +226,17 @@ pub enum Failure {
     },
     /// The server will never take this body.
     Invalid(String),
+}
+
+/// On a slow link a large request never arrives in time, however often it is sent.
+fn failure_after(time: Duration, size: usize, message: String) -> Failure {
+    match time > SLOW && size > MIN_PART {
+        true => Failure::TooLarge {
+            message,
+            by_server: false,
+        },
+        false => Failure::Later(message),
+    }
 }
 
 fn failure(status: StatusCode, body: &str) -> Failure {
@@ -250,6 +275,22 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE,
             saved
         ));
+    }
+
+    #[test]
+    fn large_requests_become_smaller_on_a_slow_link() {
+        let is_split = |seconds, size| {
+            let failure = failure_after(Duration::from_secs(seconds), size, String::new());
+            matches!(
+                failure,
+                Failure::TooLarge {
+                    by_server: false,
+                    ..
+                }
+            )
+        };
+        assert!(is_split(100, 1 << 20));
+        assert!(!is_split(1, 1 << 20) && !is_split(100, 1000));
     }
 
     #[test]

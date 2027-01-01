@@ -6,6 +6,8 @@ output_log=/var/log/minobserve-agent.log
 error_log=/var/log/minobserve-agent.log
 respawn_delay=5
 respawn_max=0
+# one open file for each log file
+rc_ulimit="-n 65536"
 
 depend() {
     need localmount
