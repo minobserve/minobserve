@@ -31,7 +31,7 @@ This needs the paid plan of Workers, docker, Node.js, and what [build.sh](../../
    AWS_ACCESS_KEY_ID="..."
    AWS_SECRET_ACCESS_KEY="..."
    MINOBSERVE_CLUSTERS="berlin-3:a-long-random-password
-   paris-1:another-one"
+   paris-1:another-random-password"
    ```
 
    `MINOBSERVE_CLUSTERS` is the list of [logins for agents](../../server#clusters), which can only write. A secret has

@@ -71,13 +71,12 @@ arrive twice.
 ## Logins and connections
 
 - An address can try 10 wrong names or passwords, and one more every 6 seconds. After that it gets
-  status 429. An IPv6 network counts as one address, and a /48 together can try 100. Failed logins are in
-  the log of the server.
-- The tries for the main login and for each cluster are counted apart. The login of a cluster goes on
-  working at an address from which it has worked before, so that nobody can keep agents out by failing
-  on purpose.
-- The password of a cluster, and that of a gateway, needs 12 characters. Take long random ones, such as
-  from `openssl rand -hex 16`. The server does not start with a password of the examples.
+  status 429, also for the main login. An IPv6 network counts as one address, and a /48 together can try
+  100. Failed logins are in the log of the server.
+- The right login of a cluster or gateway always works, however many others fail, so that nobody can keep
+  agents out by failing on purpose. So nothing slows down somebody who guesses it. It needs 12 characters,
+  but something like `berlin-12345` is still weak: take a random one, such as from `openssl rand -hex 16`.
+- The server does not start with a password of the examples.
 - Behind a proxy, all clients have the address of the proxy. With `MINOBSERVE_CLIENT_IP_HEADER`, the
   server takes it from this header, such as `X-Real-IP`. The proxy has to set it in each request, since
   otherwise a client can choose its address.
@@ -99,7 +98,7 @@ With `MINOBSERVE_CLUSTERS_FILE`, many clusters can send to one server. The file 
 
 ```
 berlin-3:a-long-random-password
-paris-1:another-one
+paris-1:another-random-password
 ```
 
 `MINOBSERVE_CLUSTERS` has the same without a file, with spaces between the clusters, so a
