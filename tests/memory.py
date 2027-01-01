@@ -154,7 +154,15 @@ def words(server):
     check_logs(server, [{"log": line} for line in lines], "aaaa", 1)
 
 
-TESTS = [empty, days, words]
+def text(server):
+    """Each word is in the same record."""
+    words = list(map("".join, itertools.product(LETTERS, repeat=4)))
+    fields = {"message": "Hi", "log": "Ho"}
+    record = {name: " ".join(word + end for word in words) for name, end in fields.items()}
+    check_logs(server, [record], "zzzzho", 1)
+
+
+TESTS = [empty, days, words, text]
 names = sys.argv[2:]
 
 
