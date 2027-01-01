@@ -396,21 +396,21 @@ struct State {
 impl State {
     /// Keeps what other clusters said about a metric, since one of them could say anything.
     fn describe(&mut self, cluster: &str, name: String, description: Description) {
-        let known = self.descriptions.get(&name);
-        if known.is_some_and(|known| known.values().any(|d| *d == description)) {
+        let old = self.descriptions.get(&name);
+        let old = old.and_then(|known| known.get(cluster));
+        if old == Some(&description) {
             return;
         }
-        let size = ENTRY + name.len() + cluster.len();
-        let old = known.and_then(|known| known.get(cluster));
-        let more = match old {
-            Some(old) => description.help.len().saturating_sub(old.help.len()),
-            None => size + description.help.len(),
-        };
-        if self.texts.take(cluster, more) {
-            let all = self.descriptions.entry(name).or_default();
-            all.insert(cluster.to_string(), description);
-            self.is_changed = true;
+        let size = |help: &str| ENTRY + name.len() + cluster.len() + help.len();
+        let before = old.map_or(0, |old| size(&old.help));
+        let after = size(&description.help);
+        if after > before && !self.texts.take(cluster, after - before) {
+            return;
         }
+        self.texts.give_back(cluster, before.saturating_sub(after));
+        let all = self.descriptions.entry(name).or_default();
+        all.insert(cluster.to_string(), description);
+        self.is_changed = true;
     }
 }
 
@@ -616,9 +616,15 @@ impl Metrics {
     /// The different ones of each metric, with that of the main login first.
     pub fn descriptions(&self) -> BTreeMap<String, Vec<Description>> {
         let state = self.state.read().unwrap();
-        let descriptions = state.descriptions.iter();
-        let descriptions =
-            descriptions.map(|(name, all)| (name.clone(), all.values().cloned().collect()));
+        let descriptions = state.descriptions.iter().map(|(name, all)| {
+            let mut different: Vec<Description> = vec![];
+            for description in all.values() {
+                if !different.contains(description) {
+                    different.push(description.clone());
+                }
+            }
+            (name.clone(), different)
+        });
         descriptions.collect()
     }
 

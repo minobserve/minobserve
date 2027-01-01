@@ -324,3 +324,31 @@ async fn an_empty_stream_goes_from_s3_too() {
     assert_eq!(count(&setup.table_on_s3().join("data")), 1);
     assert!(engine.log_stream("o", "s").is_some());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_cleanup_keeps_what_a_new_server_has() {
+    let mut setup = Setup::new();
+    let mut config = setup.config(None);
+    config.max_age = Some(Duration::from_secs(3600));
+    let old = Engine::open(config).await.unwrap();
+    write_flushed(&old, 0..200).await;
+    old.tidy().await.unwrap();
+    upload(&old).await.unwrap();
+    let stores = old.stores();
+    assert!(stores.iter().all(Store::is_empty));
+
+    let _old_data = std::mem::replace(&mut setup.data, tempfile::tempdir().unwrap());
+    let new = Engine::open(setup.config(None)).await.unwrap();
+    write_flushed(&new, 200..300).await;
+    upload(&new).await.unwrap();
+    // as if the old server had checked the owner before that
+    for store in &stores {
+        let remote = store.table().files.remote.as_ref().unwrap();
+        store.table().delete_upload(remote).await.unwrap();
+    }
+
+    let _new_data = std::mem::replace(&mut setup.data, tempfile::tempdir().unwrap());
+    let last = Engine::open(setup.config(None)).await.unwrap();
+    assert_eq!(numbers(&search(&last, "").await), Vec::from_iter(200..300));
+    assert_eq!(samples(&last).await, 1.0);
+}

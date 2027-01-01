@@ -451,7 +451,8 @@ impl Table {
         if let Some(uploads) = uploads.take() {
             // an older version could bring records back
             to.delete_versions_before(uploads.version).await?;
-            to.delete_versions_before(u64::MAX).await?;
+            // a later one is of a server that has taken over
+            to.delete_versions_before(uploads.version + 1).await?;
         }
         Ok(())
     }

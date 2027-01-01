@@ -55,7 +55,7 @@ arrive twice.
   listed, and a write into a new stream gets the status 429. All clusters together have 64 MB, of which
   the main login can use half. A
   stream without records, such as after the age limit, goes away.
-- A cluster can describe about 10,000 metrics, in 1 KB each. It cannot change what others say.
+- A cluster can describe about 5,000 metrics, in 1 KB each. It cannot change what others say.
 - A request can have 32 MB after decompression, and its records can need 64 MB of memory. Otherwise
   the reply has status 413, and the client has to send fewer records at once.
 - All requests together can need about 100 MB, and those of one login two thirds of it. Beyond that they

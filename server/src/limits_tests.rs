@@ -132,12 +132,24 @@ async fn a_cluster_cannot_change_the_descriptions_of_another() {
         let many = (0..10_000).map(|n| pair(&format!("m{round}_{n}"), "text"));
         describe(&engine, "a", &many.collect::<Vec<_>>()).await;
     }
+    // what becomes shorter makes room again
+    for round in 0..3000 {
+        let help = if round % 2 == 0 { &long[..1000] } else { "" };
+        describe(&engine, "c", &[pair("up", help)]).await;
+    }
     describe(
         &engine,
         "b",
         &[pair("up", "new from b"), pair("other", "text")],
     )
     .await;
+    describe(
+        &engine,
+        "c",
+        &[pair("up", "from a"), pair("other", "from c")],
+    )
+    .await;
+    describe(&engine, "a", &[pair("same", "new")]).await;
     let check = |engine: &Engine| {
         let metrics = engine.metrics("o").unwrap();
         let descriptions = metrics.descriptions();
@@ -146,9 +158,10 @@ async fn a_cluster_cannot_change_the_descriptions_of_another() {
             all.map(|d| d.help.clone()).collect::<Vec<_>>()
         };
         assert_eq!(helps("up"), ["from a", "new from b"]);
-        assert_eq!((helps("same").len(), helps("other").len()), (1, 1));
+        assert_eq!(helps("same"), ["new", "text"]);
+        assert_eq!(helps("other"), ["text", "from c"]);
         assert!(helps("long")[0].len() < 2000 && !descriptions.contains_key(&long));
-        assert!((10_000..30_000).contains(&descriptions.len()));
+        assert!((3000..10_000).contains(&descriptions.len()));
     };
     check(&engine);
     stop(engine).await;

@@ -92,6 +92,15 @@ impl Charges {
         true
     }
 
+    pub fn give_back(&mut self, cluster: &str, bytes: usize) {
+        let own = self.bytes.get_mut(cluster).filter(|_| bytes > 0);
+        if let Some(own) = own {
+            *own -= bytes;
+            let mut used = self.budget.used.lock().unwrap();
+            *used.get_mut(cluster).expect("added before") -= bytes;
+        }
+    }
+
     /// For what is on the disk already, and so cannot be refused any more.
     pub fn add(&mut self, cluster: &str, bytes: usize) {
         let mut used = self.budget.used.lock().unwrap();
@@ -119,6 +128,8 @@ mod tests {
         assert!(first.take("", 5) && !first.take("", 1));
         first.add("a", 100);
         assert!(!first.take("a", 1) && first.take("c", 5) && !first.take("c", 1));
+        first.give_back("c", 3);
+        assert!(first.take("c", 3) && !first.take("c", 1));
         drop(first);
         assert!(budget.used.lock().unwrap().is_empty());
     }

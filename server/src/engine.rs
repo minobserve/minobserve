@@ -69,7 +69,7 @@ const MARKED: u8 = 64;
 /// What the names of streams and fields can take, of one cluster and of all.
 const MAX_NAMES: (usize, usize) = (8 << 20, 64 << 20);
 /// The same for the descriptions of metrics.
-const MAX_TEXTS: (usize, usize) = (2 << 20, 16 << 20);
+const MAX_TEXTS: (usize, usize) = (1 << 20, 8 << 20);
 
 pub enum Data {
     Logs {
