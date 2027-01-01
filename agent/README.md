@@ -13,7 +13,7 @@ agent stops reading log files until there is space again, and then goes on where
 | `MINOBSERVE_ORG` | `default` | |
 | `MINOBSERVE_CA_FILE` | public authorities | the certificates to trust instead, as PEM |
 | `MINOBSERVE_CERT_FILE`, `MINOBSERVE_KEY_FILE` | | the [certificate](#client-certificate) of the agent and its key, as PEM |
-| `MINOBSERVE_DATA_DIR` | `./data/`, in the image `/data` | the queue, which has to survive restarts |
+| `MINOBSERVE_DATA_DIR` | `./data/`, in the image `/data` | the queue, which has to survive restarts. It should be a directory of its own |
 | `MINOBSERVE_MAX_DISK_MB` | 256 | how much can wait for the server, at least 16 |
 | `MINOBSERVE_LOGS` | | log files, such as `/var/log/*.log,/srv/*/logs/*.log` |
 | `MINOBSERVE_JOURNAL` | | the root of the machine whose systemd [journal](#journal-and-syslog) is wanted, such as `/` |
@@ -46,6 +46,7 @@ the queue.
   "made a link to this file of another user", put the real path of the file in `MINOBSERVE_LOGS`.
 - Labels of the agent win. If a JSON line has a field of the same name, also with other punctuation or
   capitals, this field gets a `_` at its end.
+  A JSON line with about 1000 fields or more stays text in `message`.
 - Below a `pods` directory, as in `/var/log/pods/*/*/*.log`, the agent reads the format of
   container runtimes. The records get the time of the line and the fields `namespace`, `pod`,
   `container` and `stream`. Lines that the runtime has split are joined.
