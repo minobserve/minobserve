@@ -92,21 +92,20 @@ pub fn write(
     message: &[u8],
 ) {
     let message = String::from_utf8_lossy(message);
-    let mut record = match message.trim_start().starts_with('{') {
+    let mut record: Map<String, Value> = match message.trim_start().starts_with('{') {
         true => serde_json::from_str(&message).unwrap_or_default(),
         false => Map::new(),
     };
     // with one for the stream and one for the time
     let count = record.len() + labels.len() + 2;
-    if !record.is_empty() && count <= MAX_FIELDS {
-        let mut names: Vec<_> = labels.keys().map(|name| clean_name(name)).collect();
-        names.extend(stream.map(|_| "stream".into()));
-        names.push("_timestamp".into());
-        rename("", &mut record, &names);
-    } else {
+    if record.is_empty() || count > MAX_FIELDS {
         record.clear();
         record.insert("message".into(), Value::String(message.into_owned()));
     }
+    let mut names: Vec<_> = labels.keys().map(|name| clean_name(name)).collect();
+    names.extend(stream.map(|_| "stream".into()));
+    names.push("_timestamp".into());
+    rename("", &mut record, &names);
     let labels = labels.iter().map(|(k, v)| (k.as_str(), v.as_str()));
     let labels = labels.chain(stream.map(|stream| ("stream", stream)));
     let labels = labels.map(|(name, value)| (name, Value::from(value)));
@@ -271,6 +270,27 @@ mod tests {
                 (&record["node_"], &record[renamed]),
                 (&"keep".into(), &value)
             );
+        }
+        let labels = ["message", "message_"].map(|name| (name.to_string(), "west".to_string()));
+        let long: Map<_, _> = (0..MAX_FIELDS)
+            .map(|n| (format!("f{n}"), 1.into()))
+            .collect();
+        let long = Value::Object(long).to_string();
+        for line in ["actual log text", &long] {
+            let mut out = vec![];
+            write(
+                &mut out,
+                &labels.clone().into(),
+                1.into(),
+                None,
+                line.as_bytes(),
+            );
+            let record: Map<String, Value> = serde_json::from_slice(&out).unwrap();
+            assert_eq!(
+                (&record["message"], &record["message_"]),
+                (&"west".into(), &"west".into())
+            );
+            assert_eq!(record["message__"], line);
         }
         let times = r#"{"_timestamp":1,"_timestamp_":2}"#;
         let record = &read(times, true, false).0[0];
