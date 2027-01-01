@@ -26,7 +26,7 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo clippy --locked -p minobserve-server --features s3 -- -D warnings
       - run: cargo test --locked --workspace
-      - run: cargo fmt --check && cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
+      - run: cargo fmt --check && cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings && cargo test --locked
         working-directory: web
 
   # crashes, power loss, full disks and log rotation
