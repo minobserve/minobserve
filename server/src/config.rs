@@ -43,6 +43,8 @@ pub struct Config {
     pub password: String,
     /// A file with the logins of the clusters that can only write.
     pub clusters_file: Option<PathBuf>,
+    /// The same logins without a file.
+    pub clusters: Option<String>,
     pub gateway: Option<Gateway>,
     /// Where a proxy in front of the server puts the address of the client.
     pub client_ip_header: Option<HeaderName>,
@@ -119,6 +121,9 @@ impl Config {
             let header = name.parse();
             header.map_err(|_| format!("MINOBSERVE_CLIENT_IP_HEADER={name} is not a header"))
         });
+        if var("MINOBSERVE_CLUSTERS").is_some() && var("MINOBSERVE_CLUSTERS_FILE").is_some() {
+            return Err("Only one of MINOBSERVE_CLUSTERS and _CLUSTERS_FILE can be set".into());
+        }
         Ok(Self {
             addr: format!(
                 "{}:{}",
@@ -134,6 +139,7 @@ impl Config {
             user,
             password: required("MINOBSERVE_PASSWORD")?,
             clusters_file: var("MINOBSERVE_CLUSTERS_FILE").map(PathBuf::from),
+            clusters: var("MINOBSERVE_CLUSTERS"),
             sync_delay: Duration::from_millis(number("MINOBSERVE_SYNC_DELAY_MS", sync_delay)?),
             memory_limit: (number::<u64>("MINOBSERVE_MEMORY_MB", 4)?.max(1) * MB) as usize,
             flush_interval: Duration::from_secs(number("MINOBSERVE_FLUSH_SECONDS", 600)?),
@@ -155,6 +161,7 @@ impl Config {
             user: "u".into(),
             password: "p".into(),
             clusters_file: None,
+            clusters: None,
             gateway: None,
             client_ip_header: None,
             max_connections: MAX_CONNECTIONS,

@@ -20,12 +20,16 @@ waits for the disk.
 docker network create minobserve
 docker run -d --restart unless-stopped --name server --network minobserve \
     -p 5080:5080 -v server:/data \
-    -e MINOBSERVE_USER=admin -e MINOBSERVE_PASSWORD=... minobserve-server
+    -e MINOBSERVE_USER=admin -e MINOBSERVE_PASSWORD=ADMIN-PASSWORD \
+    -e MINOBSERVE_CLUSTERS=edge-1:AGENT-PASSWORD minobserve-server
 docker run -d --restart unless-stopped --name agent --network minobserve \
     -v agent:/data -v /var/log:/var/log:ro -e MINOBSERVE_URL=http://server:5080 \
-    -e MINOBSERVE_USER=admin -e MINOBSERVE_PASSWORD=... \
+    -e MINOBSERVE_USER=edge-1 -e MINOBSERVE_PASSWORD=AGENT-PASSWORD \
     -e MINOBSERVE_LOGS='/var/log/*.log' minobserve-agent
 ```
+
+The UI is at http://localhost:5080, with the login `admin`. The agent has a login that can only write,
+so that whoever gets hold of a device cannot read the logs of others.
 
 On another machine, the agent needs no network of its own, only the address of the server. For the
 logs of other containers, also give it `-v /var/lib/docker/containers:/var/lib/docker/containers:ro`
@@ -36,8 +40,8 @@ The agent can also send the [systemd journal](agent#journal-and-syslog) and the
 [metrics of the machine](agent#metrics-of-the-machine), and run [as a service](agent#as-a-service)
 of systemd or OpenRC.
 
-One server can take the data of many clusters. Each gets a [login of its own](server#clusters), which
-can only write, and by which the server marks all its logs and metrics.
+One server can take the data of many clusters. Each gets such a [login of its own](server#clusters),
+by which the server marks all its logs and metrics.
 
 [deploy/cloudflare](deploy/cloudflare) runs the server on Cloudflare, with everything in R2.
 
