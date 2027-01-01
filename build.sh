@@ -3,7 +3,7 @@
 # With FEATURES=s3 the server can keep its records on S3.
 # With ARCH=arm64 they are for 64-bit Arm. This needs no Arm machine.
 # Usage: ./build.sh [tag]   (needs docker, wasm-bindgen, and musl-tools with g++, or for arm64
-#        "pip install cargo-zigbuild")
+#        "pip install -r .github/arm64-requirements.txt")
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -30,6 +30,14 @@ export CXXSTDLIB_x86_64_unknown_linux_musl=""
 cargo "$build" --locked --release --target "$target" -p minobserve-agent
 cargo "$build" --locked --release --target "$target" -p minobserve-server --features "${FEATURES:-}"
 mkdir -p "$out/data"
+for part in agent server; do
+    mkdir -p "$out/licenses-$part"
+    cp LICENSE "$out/licenses-$part/"
+    features=
+    if [ $part = server ] && [ -n "${FEATURES:-}" ]; then features=minobserve-server/$FEATURES; fi
+    ./licenses.py $part "$target" "$out/licenses-$part/THIRD-PARTY.txt" "$out/packages-$part.cdx.json" "$features"
+    gzip -9nf "$out/licenses-$part/THIRD-PARTY.txt"
+done
 [ -z "${NO_IMAGES:-}" ] || exit 0
 
 for part in agent server; do

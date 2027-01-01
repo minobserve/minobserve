@@ -120,6 +120,23 @@ BIN=... python3 tests/gateway.py nginx             # client certificates, also w
 BIN=... MINIO_BIN=... python3 tests/cloudflare.py # the container for Cloudflare, with wrangler
 ```
 
+## Releases
+
+A [release](https://github.com/minobserve/minobserve/releases) has archives with the static programs, and
+images at `ghcr.io/minobserve`. To check that an archive or image was built here from the tagged commit:
+
+```sh
+gh attestation verify minobserve-agent-*.tar.gz --repo minobserve/minobserve
+gh attestation verify oci://ghcr.io/minobserve/minobserve-agent:VERSION --repo minobserve/minobserve
+```
+
+Each `.cdx.json` lists the Rust packages in a program, and `THIRD-PARTY.txt.gz` has their licences. In an
+image, it is in `/licenses`.
+
+To make one: set the version in the four `Cargo.toml` and the date in [CHANGELOG.md](CHANGELOG.md), wait
+for CI on `main`, and push the tag, such as `v0.1.0`. A workflow builds it all and leaves a draft, which a
+person checks and publishes.
+
 ## License
 
 [AGPL-3.0](LICENSE), as OpenObserve.

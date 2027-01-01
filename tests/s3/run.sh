@@ -36,7 +36,7 @@ openssl x509 -req -in "$work/csr" -CA "$work/ca.crt" -CAkey "$work/ca.key" -days
     -extfile <(echo "subjectAltName=IP:127.0.0.1") 2>/dev/null
 
 # OpenBao is the issuer: a token lasts 20 seconds, and its agent keeps a file with a fresh one
-docker run -d --name $bao --network host --cap-add IPC_LOCK openbao/openbao:latest \
+docker run -d --name $bao --network host --cap-add IPC_LOCK openbao/openbao:2.7.4 \
     server -dev -dev-root-token-id=root -dev-listen-address=127.0.0.1:8200 >/dev/null
 wait_for vault sys/health
 vault identity/oidc/config -d '{"issuer":"http://127.0.0.1:8200"}' >/dev/null
@@ -68,7 +68,7 @@ template {
 }
 HCL
 chmod -R a+rwX "$work" && chmod a+rx "$work"
-docker run -d --name $bao-agent --network host -v "$work/agent:/agent" openbao/openbao:latest \
+docker run -d --name $bao-agent --network host -v "$work/agent:/agent" openbao/openbao:2.7.4 \
     agent -config=/agent/agent.hcl >/dev/null
 wait_for test -s "$work/agent/token"
 

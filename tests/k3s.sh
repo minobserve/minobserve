@@ -8,7 +8,10 @@ cd "$(dirname "$0")/.."
 NODE=minobserve-k3s
 PODS=5
 LINES=700
-BASE=$(sed -n 's/^FROM //p' agent/Dockerfile)
+base=$(sed -n 's/^FROM //p' agent/Dockerfile)
+BASE=${base%@*}
+docker image inspect "$base" >/dev/null 2>&1 || docker pull -q "$base"
+docker tag "$base" "$BASE"
 tag=${1:-latest}
 
 trap 'docker rm -fv "$NODE" >/dev/null 2>&1 || true' EXIT

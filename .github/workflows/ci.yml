@@ -2,6 +2,8 @@ name: CI
 on:
   push: { branches: [main] }
   pull_request:
+  # also finds problems of packages that did not change
+  schedule: [{ cron: "23 4 * * *" }]
 
 permissions: { contents: read }
 
@@ -57,3 +59,67 @@ jobs:
           unzip -q verus.zip -d "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/verus-x86-linux" >>"$GITHUB_PATH"
       - run: ./verify.sh
+
+  # known vulnerabilities, licences, and where packages come from
+  dependencies:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      VERSION: 0.22.3
+      SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { persist-credentials: false }
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - run: |
+          name=cargo-deny-$VERSION-x86_64-unknown-linux-musl
+          curl -fsSLO "https://github.com/EmbarkStudios/cargo-deny/releases/download/$VERSION/$name.tar.gz"
+          echo "$SHA256  $name.tar.gz" | sha256sum -c
+          tar xzf "$name.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name" >>"$GITHUB_PATH"
+      - run: cargo-deny --locked --all-features check
+      - run: cargo-deny --locked --config ../deny.toml check
+        working-directory: web
+      - run: npm audit --package-lock-only
+        working-directory: deploy/cloudflare
+
+  # the programs and images as in a release, with S3
+  build:
+    uses: ./.github/workflows/build.yml
+    with: { arch: amd64, features: s3 }
+
+  # the same programs with S3, gateways, Kubernetes and Cloudflare
+  systems:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: { test: [s3, takeover, nginx, haproxy, k3s, cloudflare] }
+    env:
+      OUT: target/x86_64-unknown-linux-musl/release
+      MINIO: v0.0.0-20260212201848-7aac2a2c5b7c
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: build-amd64-s3 }
+      - run: mkdir -p "$OUT" && tar xf build.tar -C "$OUT"
+      # there is no image of it any more
+      - if: contains(fromJSON('["s3", "takeover", "cloudflare"]'), matrix.test)
+        run: |
+          GOBIN="$RUNNER_TEMP" go install "github.com/minio/minio@$MINIO"
+          echo "MINIO_BIN=$RUNNER_TEMP/minio" >>"$GITHUB_ENV"
+      - run: |
+          export BIN=$PWD/$OUT SERVER_BIN=$PWD/$OUT/minobserve-server
+          case ${{ matrix.test }} in
+            s3) tests/s3/run.sh ;;
+            takeover) python3 tests/s3/takeover.py 45 ;;
+            nginx | haproxy) python3 tests/gateway.py ${{ matrix.test }} ;;
+            k3s)
+              for part in agent server; do docker build -t "minobserve-$part:ci" -f $part/Dockerfile "$OUT"; done
+              tests/k3s.sh ci ;;
+            cloudflare)
+              npm ci --prefix deploy/cloudflare
+              python3 tests/cloudflare.py ;;
+          esac
