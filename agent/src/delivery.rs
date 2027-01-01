@@ -5,7 +5,7 @@ use std::{
     borrow::Cow,
     fs::{self, File},
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Mutex,
     time::SystemTime,
 };
@@ -23,11 +23,21 @@ const MAX_SEARCHES: usize = 64;
 pub struct Refused {
     dir: PathBuf,
     max_size: u64,
+    /// Makes the names in a directory last, which a test lets fail.
+    sync_dir: fn(&Path) -> io::Result<()>,
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
 }
 
 impl Refused {
     pub fn new(dir: PathBuf, max_size: u64) -> Self {
-        Self { dir, max_size }
+        Self {
+            dir,
+            max_size,
+            sync_dir,
+        }
     }
 
     /// Those that are there, the oldest first.
@@ -53,12 +63,14 @@ impl Refused {
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&new, self.dir.join(name))?;
-        File::open(&self.dir)?.sync_all()
+        (self.sync_dir)(&self.dir)
     }
 
     /// Returns once the body is safe on the disk. The same body again changes nothing.
     fn keep(&self, kind: Kind, body: &[u8], reason: &str) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
+        // another try may have created it, and then failed
+        self.dir.parent().map_or(Ok(()), self.sync_dir)?;
         let (bytes, end) = match kind {
             Kind::Logs => (zstd::decode_all(body)?, "json"),
             // can be sent again as it is
@@ -67,7 +79,7 @@ impl Refused {
         let name = format!("{:08x}-{}.{end}", crc32fast::hash(&bytes), bytes.len());
         let path = self.dir.join(&name);
         if path.exists() {
-            return Ok(());
+            return (self.sync_dir)(&self.dir);
         }
         let mut files = self.files()?;
         let mut size: u64 = files.iter().map(|(_, size, _)| size).sum();
@@ -228,8 +240,10 @@ mod tests {
     use std::{
         io::{BufRead, BufReader, Read},
         net::TcpListener,
-        path::Path,
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
         thread,
     };
 
@@ -417,6 +431,32 @@ mod tests {
         // the next batch is not the same one, even with the same content
         delivery.send(&logs(&all)).unwrap();
         assert_eq!(arrived(), all.concat().repeat(2));
+    }
+
+    #[test]
+    fn a_batch_stays_until_what_is_put_aside_is_durable() {
+        static LEFT: AtomicUsize = AtomicUsize::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        // the directory above, the file, and then both again for the file that is there already
+        for works in 0..4 {
+            LEFT.store(works, Ordering::Relaxed);
+            let mut refused = Refused::new(dir.path().join(works.to_string()), 1 << 20);
+            refused.sync_dir = |dir| {
+                let left = LEFT.load(Ordering::Relaxed);
+                LEFT.store(left.wrapping_sub(1), Ordering::Relaxed);
+                match left {
+                    0 => Err(io::Error::other("no sync")),
+                    _ => sync_dir(dir),
+                }
+            };
+            let (client, _) = serve(|_| reply(400));
+            let delivery = Delivery::new(&client, &refused);
+            let batch = logs(&lines(1));
+            assert_eq!(delivery.send(&batch).is_ok(), works >= 2);
+            assert_eq!(delivery.send(&batch).is_ok(), works < 2);
+            delivery.send(&batch).unwrap();
+            assert_eq!(texts(&refused.dir), lines(1));
+        }
     }
 
     #[test]
