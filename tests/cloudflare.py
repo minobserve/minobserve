@@ -1,7 +1,7 @@
 """Runs deploy/cloudflare locally with "wrangler dev", and MinIO in place of R2. An agent sends log
 lines through the Worker while the container is killed, its settings change, and MinIO is away.
 
-BIN is a directory with both programs, the server with the feature s3. MINIO_BIN is MinIO. WRANGLER
+BIN is the directory in which build.sh has put both programs, the server with the feature s3. MINIO_BIN is MinIO. WRANGLER
 is its command, by default "npx wrangler" in deploy/cloudflare. Needs docker. Takes about a minute."""
 
 import base64
@@ -132,6 +132,7 @@ try:
         os.symlink(f"{root}/deploy/cloudflare/node_modules", f"{app}/node_modules")
     os.makedirs(f"{work}/image/data")
     shutil.copy(os.environ["BIN"] + "/minobserve-server", f"{work}/image")
+    shutil.copytree(os.environ["BIN"] + "/licenses-server", f"{work}/image/licenses-server")
     with open(f"{app}/wrangler.jsonc") as file:
         config = file.read()
     config = config.replace("../../target/x86_64-unknown-linux-musl/release", "../image")

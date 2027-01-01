@@ -11,8 +11,8 @@ full disks. Records can arrive twice.
 
 Before you use it:
 
-- Each agent needs a login of its own, or a client certificate. The password of a cluster or gateway has
-  at least 12 characters.
+- Give each agent a login of its own, or a client certificate, since the main login can read everything.
+  The password of a cluster or gateway needs at least 12 characters.
 - The server has no TLS. Put a proxy with HTTPS in front of it if others can reach the network.
 - At the disk limit, the oldest records go, whoever they are from. `MINOBSERVE_CLUSTER_MB_PER_DAY` limits
   each cluster, and is off by default.
