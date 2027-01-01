@@ -12,7 +12,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    permissions: { contents: write, pull-requests: write, actions: write }
+    permissions: { contents: write, pull-requests: write }
     env:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ inputs.version }}
@@ -28,7 +28,8 @@ jobs:
           git commit -am "chore: release $VERSION"
           git push origin "$branch"
           {
-            echo "Merging this releases $VERSION, once somebody has approved the job \`publish\`. These are its notes:"
+            echo "**Approve workflows to run** below starts the checks. Merging this releases $VERSION, once somebody has"
+            echo "approved the job \`publish\`. These are its notes:"
             echo
             ./version.py notes "$VERSION"
           } >"$RUNNER_TEMP/body.md"
@@ -36,6 +37,3 @@ jobs:
             echo "::error::Actions may not open pull requests here. Open it yourself: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$branch?expand=1"
             exit 1
           }
-          # GitHub starts nothing by itself for what this token pushes
-          gh workflow run ci.yml --ref "$branch"
-          gh workflow run release.yml --ref "$branch"

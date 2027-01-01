@@ -71,11 +71,22 @@ def git(*arguments):
     return subprocess.run(["git", *arguments], check=True, capture_output=True, text=True).stdout
 
 
+def check_next(before, text, version):
+    """A release that is ready may still wait for its approval, without a tag."""
+    try:
+        notes(text, before)
+    except ValueError:
+        return
+    if order(version) <= order(before):
+        raise ValueError(f"{version} has to be higher than {before}, which was ready before")
+
+
 def prepare(version, released, today):
     """Changes nothing if something is wrong."""
     late = [tag for tag in released if order(tag) >= order(version)]
     if late:
         raise ValueError(f"{version} has to be higher than {max(late, key=order)}, which has a tag")
+    check_next(version_in(read("server/Cargo.toml")), read("CHANGELOG.md"), version)
     files = {}
     for part in PARTS:
         text = read(f"{part}/Cargo.toml")
@@ -99,12 +110,7 @@ def prepare(version, released, today):
 def due(before, after):
     """Each is the version and the changelog of a commit. Later commits do not release it again."""
     body = notes(after[1], after[0])
-    try:
-        notes(before[1], before[0])
-    except ValueError:
-        return body
-    if before[0] == after[0]:
-        raise ValueError(f"{after[0]} was ready before")
+    check_next(*before, after[0])
     return body
 
 
@@ -143,6 +149,7 @@ def test():
     assert due(("0.2.0", opened), ("0.2.0", dated)) == "Text."
     fails("still not ready", due, ("0.2.0", opened), ("0.2.0", opened + "\n"))
     fails("a later commit", due, ("0.2.0", dated), ("0.2.0", dated + "More.\n"))
+    fails("an earlier trial", due, ("0.2.0-rc.2", opened), ("0.2.0-rc.1", opened))
     fails("after a trial", due, ("0.2.0-rc.1", opened), ("0.2.0-rc.1", opened + "More.\n"))
 
     here = {path: read(path) for path in [*(f"{part}/Cargo.toml" for part in PARTS), *LOCKS, "CHANGELOG.md"]}
@@ -156,9 +163,10 @@ def test():
         fails("has a tag", prepare, "7.0.0-rc.1", ["6.0.0", "7.0.0-rc.1"], "2027-04-01")
         fails("another version in the changelog", prepare, "8.0.0", [], "2027-04-01")
         assert all(read(path) == text for path, text in here.items()), "a failed run changed a file"
-        for version in ["7.0.0-rc.1", "7.0.0"]:
+        for version in ["7.0.0-rc.2", "7.0.0"]:
             prepare(version, ["6.0.0"], "2027-04-01")
             assert all(version_in(read(f"{part}/Cargo.toml")) == version for part in PARTS)
+            fails("lower, without a tag", prepare, "7.0.0-rc.1", [], "2027-04-01")
             for lock, parts in LOCKS.items():
                 now = read(lock).splitlines()
                 changed = [line for line, was in zip(now, here[lock].splitlines(), strict=True) if line != was]

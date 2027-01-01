@@ -142,9 +142,11 @@ To make one:
    with a version, which needs a section in [CHANGELOG.md](CHANGELOG.md) that is `not released yet`. It opens a
    pull request with the version, and the date in the changelog. A trial such as `0.1.0-rc.1` leaves the
    changelog as it is, and should come first.
-2. Merge it. A workflow builds it all and then waits for an approval. Give it after CI has passed on `main`. The
-   images are at `ghcr.io` from then on.
-3. Check the draft of the release, and publish it. This creates the tag, which only admins can do.
+2. Press *Approve workflows to run* in the pull request, which starts its checks. Then review and merge it.
+3. A workflow builds it all and then waits for an approval. Give it after CI has passed on `main`. The images
+   are at `ghcr.io` from then on. If the workflows on `main` have changed since the merge, GitHub can refuse the
+   draft. The job then stops before the images, and says what an admin has to run.
+4. Check the draft of the release, and publish it. This creates the tag, which only admins can do.
 
 Without the workflow, `./version.py prepare VERSION` makes the same changes for a pull request of your own.
 

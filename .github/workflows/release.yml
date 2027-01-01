@@ -5,9 +5,8 @@ on:
   push:
     branches: [main]
     paths: [server/Cargo.toml, CHANGELOG.md]
-  workflow_dispatch:
   pull_request:
-    paths: [.github/**, "*/Dockerfile", "*.sh", "*.py", web/build.sh, server/Cargo.toml]
+    paths: [.github/**, "*/Dockerfile", "*.sh", "*.py", web/build.sh, server/Cargo.toml, CHANGELOG.md]
 
 permissions: { contents: read }
 
@@ -89,13 +88,29 @@ jobs:
           ./version.py notes "$VERSION" >notes.md
           passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success" --jq .total_count)
           [ "$passed" != 0 ] || { echo "CI has not passed on this commit. Run this job again after that"; exit 1; }
-          # a draft counts too
-          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
-          if grep -qxF "v$VERSION" <<<"$releases"; then echo "There is a release v$VERSION already"; exit 1; fi
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$VERSION" --jq '.[].ref')
+          if grep -qxF "refs/tags/v$VERSION" <<<"$tags"; then echo "There is a tag v$VERSION already"; exit 1; fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: release, path: out }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { path: builds, pattern: build-* }
+      # before the images, since GitHub refuses it if main has got other workflows since this commit
+      - run: |
+          case $VERSION in *-*) trial=true ;; *) trial=false ;; esac
+          found=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.tag_name == "v" + env.VERSION) | "\(.draft) \(.target_commitish)"')
+          case $found in
+            "")
+              create=(gh release create "v$VERSION" --draft --target "$GITHUB_SHA" "--prerelease=$trial"
+                --title "$VERSION" --notes "Not complete yet: do not publish")
+              "${create[@]}" || {
+                echo "::error::If main has other workflows by now, an admin has to run this, and then this job again:"
+                echo "${create[*]@Q} --repo $GITHUB_REPOSITORY"
+                exit 1
+              } ;;
+            "true $GITHUB_SHA") echo "Goes on with the draft of an earlier try" ;;
+            *) echo "There is another release v$VERSION already: $found"; exit 1 ;;
+          esac
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -138,6 +153,5 @@ jobs:
           subject-digest: ${{ steps.images.outputs.server_s3 }}
           push-to-registry: true
       - run: |
-          case $VERSION in *-*) trial=true ;; *) trial=false ;; esac
-          gh release create "v$VERSION" --draft --target "$GITHUB_SHA" --prerelease=$trial --title "$VERSION" \
-            --notes-file notes.md out/*
+          gh release upload "v$VERSION" --clobber out/*
+          gh release edit "v$VERSION" --draft --notes-file notes.md
