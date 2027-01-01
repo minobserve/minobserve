@@ -56,8 +56,15 @@ struct State {
 
 /// Whether it looks like `trace:id` or `app.kubernetes.io/name`, and not like an address or a path.
 fn is_key(name: &str) -> bool {
-    let is_part = |c: char| c.is_alphanumeric() || "_.-@:/".contains(c);
-    name.chars().all(is_part) && name.starts_with(char::is_alphanumeric) && !name.contains("://")
+    let is_word = |text: &str| {
+        let is_part = |c: char| c.is_alphanumeric() || "_.-@".contains(c);
+        text.starts_with(char::is_alphanumeric) && text.chars().all(is_part)
+    };
+    match name.split_once('/') {
+        // a label of Kubernetes, whose first part is a domain
+        Some((domain, rest)) => domain.contains('.') && is_word(domain) && is_word(rest),
+        None => name.split(':').count() <= 2 && name.split(':').all(is_word),
+    }
 }
 
 impl State {
