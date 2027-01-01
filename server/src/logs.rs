@@ -29,7 +29,7 @@ use crate::{
     engine::now,
     files::{BATCH_ROWS, Files},
     index::{self, Words},
-    record::{Chunk, Fields, Kind, OVERFLOW, Reader, TEXT_FIELDS, TIME, to_batch},
+    record::{Chunk, Fields, Kind, OVERFLOW, Reader, TEXT_FIELDS, TIME, clean_field, to_batch},
     summary::Summary,
     table::{Change, Info, Segment, Segments, Table, merged_info},
     words::each_word,
@@ -52,6 +52,12 @@ struct State {
     fields: Arc<Fields>,
     /// Names of fields that have no column.
     extra: BTreeSet<String>,
+}
+
+impl State {
+    fn has_field(&self, name: &str) -> bool {
+        self.fields.iter().any(|(field, _)| field == name) || self.extra.contains(name)
+    }
 }
 
 pub struct Logs {
@@ -149,8 +155,14 @@ impl Logs {
     /// Whether no record has the field. Beyond so many names, the server does not know it.
     pub fn is_missing(&self, name: &str) -> bool {
         let state = self.state.read().unwrap();
-        let has = state.fields.iter().any(|(field, _)| field == name);
-        !has && !state.extra.contains(name) && state.extra.len() < MAX_NAMES
+        !state.has_field(name) && state.extra.len() < MAX_NAMES
+    }
+
+    /// The name of the field here, which may have been changed since the client sent it.
+    pub fn field_name(&self, name: &str) -> Option<String> {
+        let state = self.state.read().unwrap();
+        let mut names = [name.to_string(), clean_field(name)].into_iter();
+        names.find(|name| state.has_field(name))
     }
 
     pub fn freeze(&self, through: u64) {

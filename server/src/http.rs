@@ -795,7 +795,8 @@ async fn search(
     let search = Search::new(&logs, &request.search, request.start, request.end);
     if request.step.is_some() || request.by.is_some() {
         let step = request.step.map(|step| step.clamp(1, 1 << 30) * SECOND);
-        let by = request.by.as_deref().map(record::clean_field);
+        let find = |name: &str| logs.field_name(name).unwrap_or(record::clean_field(name));
+        let by = request.by.as_deref().map(find);
         let counts = search.count(step, by.as_deref()).await?;
         let counts = counts
             .into_iter()
@@ -1297,6 +1298,10 @@ mod tests {
         };
         let records = r#"[{"User.Name":"bob"},{"User.Name":"eve"},{"User.Name":"eve"}]"#;
         ask("POST", "/api/Prod/My.App/_json", records).await;
+        // some names change again if they are cleaned twice
+        let records = r#"[{"message":"app kubernetes io name web trace id t1"},
+            {"app.kubernetes.io/name":"web","trace:id":"t1","İd":"alice","i_d":"bob"}]"#;
+        ask("POST", "/api/Prod/Names/_json", records).await;
         for _ in 0..2 {
             for org in ["Prod", "prod"] {
                 let uri = format!("/api/{org}/streams?type=logs");
@@ -1315,6 +1320,33 @@ mod tests {
                     );
                 }
             }
+            let names = json!({"stream": "names", "start": 0, "end": i64::MAX});
+            let ask_names = async |key: &str, value: &str| {
+                let mut query = names.clone();
+                query[key] = value.into();
+                ask("POST", "/api/prod/_query", &query.to_string()).await
+            };
+            let record = ask_names("search", "i_d=bob").await["hits"][0].take();
+            let stored = record.as_object().unwrap().keys();
+            let stored = stored.map(|name| (name.as_str(), record[name].as_str()));
+            let sent = [
+                ("app.kubernetes.io/name", Some("web")),
+                ("trace:id", Some("t1")),
+                ("İd", Some("alice")),
+            ];
+            for (name, value) in stored.chain(sent) {
+                let Some(value) = value else { continue };
+                let reply = ask_names("search", &format!("{name}={value}")).await;
+                assert_eq!(reply["hits"], json!([record]), "{name}");
+                assert_eq!(reply["notice"], Value::Null, "{name}");
+                let counts = ask_names("by", name).await["counts"].take();
+                assert!(counts.to_string().contains(value), "{name}: {counts}");
+            }
+            let reply = ask_names("search", "\"trace:id=t1\"").await;
+            assert_eq!(
+                reply["hits"][0]["message"],
+                "app kubernetes io name web trace id t1"
+            );
             engine.flush(&mut None).await.unwrap();
         }
     }

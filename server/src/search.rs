@@ -140,14 +140,14 @@ fn compare(cell: &Cell, operator: Operator, value: &str) -> Option<bool> {
 
 impl Condition {
     /// Reads a search like `timeout -debug level=error code>=500 path="/a b"`. Words are looked
-    /// up in the text fields.
-    fn parse(search: &str) -> Vec<Self> {
+    /// up in the text fields. `find` has the names of the fields of the stream.
+    fn parse(search: &str, find: impl Fn(&str) -> Option<String>) -> Vec<Self> {
         let conditions = split_terms(search).into_iter().filter_map(|term| {
             let (exclude, term) = match term.strip_prefix('-') {
                 Some(rest) if !rest.is_empty() => (true, rest),
                 _ => (false, term.as_str()),
             };
-            if let Some(condition) = Self::parse_field(term, exclude) {
+            if let Some(condition) = Self::parse_field(term, exclude, &find) {
                 return Some(condition);
             }
             let terms = words::terms(&unquote(term));
@@ -156,13 +156,20 @@ impl Condition {
         conditions.collect()
     }
 
-    fn parse_field(term: &str, exclude: bool) -> Option<Self> {
+    fn parse_field(
+        term: &str,
+        exclude: bool,
+        find: impl Fn(&str) -> Option<String>,
+    ) -> Option<Self> {
         let end = term.find(['=', '!', '<', '>'])?;
         let (name, rest) = term.split_at(end);
         let is_name = |c: char| c.is_alphanumeric() || "_.-@".contains(c);
-        if name.is_empty() || !name.chars().all(is_name) {
+        if name.is_empty() || name.contains('"') {
             return None;
         }
+        // others are fields only if the stream has them, so that an address is not one
+        let is_plain = name.chars().all(is_name);
+        let name = find(name).or_else(|| is_plain.then(|| clean_field(name)))?;
         let operators = [
             ("!=", Operator::NotEqual),
             (">=", Operator::GreaterEqual),
@@ -175,7 +182,7 @@ impl Condition {
             .into_iter()
             .find_map(|(text, operator)| Some((operator, rest.strip_prefix(text)?)))?;
         Some(Self::Field {
-            name: clean_field(name),
+            name,
             operator,
             value: unquote(value),
             exclude,
@@ -346,7 +353,7 @@ type Place = (i64, usize, u32);
 
 /// What may be wrong with the search, though it has a result.
 pub fn notice(logs: &Logs, text: &str) -> Option<String> {
-    let conditions = Condition::parse(text);
+    let conditions = Condition::parse(text, |name| logs.field_name(name));
     let mut names = conditions.iter().filter_map(Condition::field);
     let name = names.find(|name| *name != TIME && logs.is_missing(name))?;
     Some(format!(
@@ -376,7 +383,7 @@ impl Search {
             fields,
         });
         Self {
-            conditions: Condition::parse(text),
+            conditions: Condition::parse(text, |name| logs.field_name(name)),
             start,
             end,
             sources,
@@ -742,7 +749,9 @@ mod tests {
         let rows = chunk.rows.iter().map(|(time, json)| (*time, &**json));
         let batch = to_batch(rows, &chunk.fields, None);
         let reader = Reader::new(&batch);
-        let conditions = Condition::parse(search);
+        let has = |name: &String| chunk.fields.iter().any(|(field, _)| field == name);
+        let find = |name: &str| Some(clean_field(name)).filter(has);
+        let conditions = Condition::parse(search, find);
         let rows = 0..batch.num_rows();
         rows.filter(|row| conditions.iter().all(|c| c.matches(&reader, *row)))
             .map(|row| row as i64 + 1)
