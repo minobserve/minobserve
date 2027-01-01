@@ -33,6 +33,8 @@ use tempfile::TempDir;
 use super::{tests::*, *};
 
 const URI: &str = "s3://bucket/fleet";
+/// How many writes have to be confirmed for a run to count.
+const ENOUGH: usize = 50;
 
 struct Random(Mutex<u64>);
 
@@ -238,8 +240,12 @@ async fn take_over_again_and_again(seed: u64) -> (usize, usize) {
     let random = Arc::new(Random(Mutex::new(seed)));
     let shared = Arc::new(Shared::default());
     let mut running = vec![];
-    for round in 0..25 {
+    // a busy machine needs more rounds until enough was saved to lose
+    for round in 0..200 {
         let saved = shared.saved.lock().unwrap().clone();
+        if round >= 25 && saved.len() > ENOUGH {
+            break;
+        }
         let server = Arc::new(start(&bucket, &random, true).await);
         let found = found(&server).await;
         let lost: Vec<_> = saved.difference(&found).collect();
@@ -263,6 +269,7 @@ async fn take_over_again_and_again(seed: u64) -> (usize, usize) {
     let found = found(&server).await;
     let lost: Vec<_> = saved.difference(&found).collect();
     assert!(lost.is_empty(), "seed {seed}: {lost:?} lost at the end");
+    assert!(saved.len() > ENOUGH, "seed {seed}: only {}", saved.len());
     (saved.len(), found.len())
 }
 
@@ -275,7 +282,6 @@ async fn nothing_is_lost_while_servers_overlap() {
     let mut runs = futures::stream::iter(runs).buffer_unordered(6);
     while let Some((saved, found)) = runs.next().await {
         println!("{saved} saved, {found} found");
-        assert!(saved > 50, "only {saved}");
     }
 }
 
