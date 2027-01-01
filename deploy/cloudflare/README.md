@@ -30,12 +30,12 @@ This needs the paid plan of Workers, docker, Node.js, and what [build.sh](../../
    MINOBSERVE_PASSWORD="..."
    AWS_ACCESS_KEY_ID="..."
    AWS_SECRET_ACCESS_KEY="..."
-   CLUSTERS="berlin-3:a-long-random-password
+   MINOBSERVE_CLUSTERS="berlin-3:a-long-random-password
    paris-1:another-one"
    ```
 
-   `CLUSTERS` is the list of [logins for clusters](../../server#clusters), and optional. A secret has at
-   most 5 KB.
+   `MINOBSERVE_CLUSTERS` is the list of [logins for agents](../../server#clusters), which can only write. A secret has
+   at most 5 KB.
 5. Deploy. This also works for updates, and for changed settings and secrets:
 
    ```sh
@@ -46,8 +46,8 @@ This needs the paid plan of Workers, docker, Node.js, and what [build.sh](../../
    them first. A `$` in a password has to be written as `\$`. To delete a secret, use
    `npx wrangler secret delete`.
 
-The agents then get `MINOBSERVE_URL=https://minobserve.YOUR-SUBDOMAIN.workers.dev`. The UI is at the same
-address.
+The agents then get `MINOBSERVE_URL=https://minobserve.YOUR-SUBDOMAIN.workers.dev`, and a name and password
+of `MINOBSERVE_CLUSTERS` as `MINOBSERVE_USER` and `MINOBSERVE_PASSWORD`. The UI is at the same address.
 
 ## Good to know
 
@@ -58,7 +58,8 @@ address.
   what gets no reply meanwhile.
 - Without requests, the container stops after 15 to 30 minutes, and starts again with the next one.
   Agents that send all the time keep it running.
-- Requests without a login do not start the container, apart from those for the UI.
+- Requests to the API without an `Authorization` or `Cookie` header do not start the container. All
+  others do, also with a wrong login, since only the server can check it.
 - Do not deploy a second Worker with the same `MINOBSERVE_S3_URI`. The two servers would stop each other
   all the time.
 - The bucket must have no lifecycle rule that deletes objects.

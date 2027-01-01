@@ -29,6 +29,7 @@ fi
 export CXXSTDLIB_x86_64_unknown_linux_musl=""
 cargo "$build" --locked --release --target "$target" -p minobserve-agent
 cargo "$build" --locked --release --target "$target" -p minobserve-server --features "${FEATURES:-}"
+mkdir -p "$out/data"
 [ -z "${NO_IMAGES:-}" ] || exit 0
 
 for part in agent server; do

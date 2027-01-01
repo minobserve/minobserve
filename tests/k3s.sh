@@ -23,8 +23,8 @@ kill_all() {
 
 # The full disks are these two tmpfs mounts.
 docker run -d --name "$NODE" --privileged --tmpfs /run --tmpfs /var/run ${K3S_DOCKER_ARGS:-} \
-    --tmpfs /server:size=300m --tmpfs /var/lib/minobserve-agent:size=50m \
-    -p 127.0.0.1::30080 rancher/k3s:v1.33.6-k3s1 server --disable-helm-controller \
+    --tmpfs /server:size=300m,uid=10001,gid=10001 --tmpfs /var/lib/minobserve-agent:size=50m \
+    rancher/k3s:v1.33.6-k3s1 server --disable-helm-controller \
     --disable coredns,traefik,servicelb,metrics-server,local-storage \
     --kubelet-arg=container-log-max-size=20Ki --kubelet-arg=container-log-max-files=20 \
     '--kubelet-arg=eviction-hard=nodefs.available<1%,imagefs.available<1%' >/dev/null
@@ -35,7 +35,7 @@ load rancher/mirrored-pause:3.6 "minobserve-agent:$tag" "minobserve-server:$tag"
 # without the parts of k3s that need other images: a fixed volume, and an address in place of DNS
 sed -e "s/persistentVolumeClaim: { claimName: data }/hostPath: { path: \/server }/" \
     -e "s/image: \(minobserve-.*\)/image: docker.io\/library\/\1:$tag/" \
-    -e "s/ports: \[{ port: 5080 }\]/type: NodePort\n  clusterIP: 10.43.0.80\n  ports: [{ port: 5080, nodePort: 30080 }]/" \
+    -e "s/^  ports: \[{ port: 5080 }\]/  clusterIP: 10.43.0.80\n  ports: [{ port: 5080 }]/" \
     -e "s/minobserve-server:5080/10.43.0.80:5080/" deploy/k8s.yaml |
     docker exec -i "$NODE" kubectl apply -f - >/dev/null
 node kubectl -n minobserve rollout status statefulset/minobserve-server --timeout=90s
@@ -44,18 +44,20 @@ node kubectl create deployment writer --replicas=$PODS --image="$BASE" -- \
 
 # Prints how many pods have sent all lines, and how many lines arrived more than once.
 arrived() {
-    python3 - "$(docker port "$NODE" 30080)" "$LINES" <<'PY'
-import base64, collections, json, sys, time, urllib.request
-addr, lines = sys.argv[1], int(sys.argv[2])
+    # from the node, since the network policy keeps others out
+    python3 - "$NODE" "$LINES" <<'PY'
+import base64, collections, json, subprocess, sys, time
+node, lines = sys.argv[1], int(sys.argv[2])
 now = int(time.time() * 1e6)
 body = {"stream": "logs", "search": "container=alpine", "start": now - 3600 * 10**6, "end": now, "size": 100000}
-headers = {
-    "Authorization": "Basic " + base64.b64encode(b"admin:change-me").decode(),
-    "Content-Type": "application/json",
-}
-request = urllib.request.Request(f"http://{addr}/api/default/_query", json.dumps(body).encode(), headers)
+login = base64.b64encode(b"admin:change-me").decode()
+reply = subprocess.check_output([
+    "docker", "exec", node, "wget", "-qO-", "-T", "10", "--header", f"Authorization: Basic {login}",
+    "--header", "Content-Type: application/json", "--post-data", json.dumps(body),
+    "http://10.43.0.80:5080/api/default/_query",
+])
 seen = collections.defaultdict(collections.Counter)
-for hit in json.load(urllib.request.urlopen(request, timeout=10))["hits"]:
+for hit in json.loads(reply)["hits"]:
     seen[hit["pod"]][int(hit["message"].split()[1])] += 1
 complete = sum(all(pod[n] for n in range(1, lines + 1)) for pod in seen.values())
 print(complete, sum(sum(pod.values()) - len(pod) for pod in seen.values()))
@@ -83,5 +85,9 @@ for ((i = 0; i < 50; i++)); do
 done
 node kubectl get pods -A
 node sh -c "ls /var/log/pods/default_writer*/alpine/"
+# a pod that is no agent cannot even connect
+if node kubectl exec deployment/writer -- wget -qO- -T 3 http://10.43.0.80:5080/healthz 2>/dev/null; then
+    echo "the network policy does not work"; exit 1
+fi
 echo "${result% *} of $PODS pods have all $LINES lines at the server, ${result#* } lines arrived twice"
 [ "${result% *}" = "$PODS" ] && echo OK || { echo FAILED; exit 1; }

@@ -39,7 +39,8 @@ struct List {
 }
 
 pub struct Clusters {
-    path: PathBuf,
+    /// None if the list came without a file, and so never changes.
+    path: Option<PathBuf>,
     /// The login that can do everything, whose name no cluster can have.
     user: String,
     list: Mutex<List>,
@@ -88,12 +89,29 @@ fn read(path: &Path, user: &str) -> Result<BTreeMap<String, String>, String> {
 }
 
 impl Clusters {
+    /// Of a list that can also have spaces between the clusters, as it fits into a variable.
+    pub fn from_text(text: &str, user: &str) -> Result<Self, String> {
+        let lines = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'));
+        let lines: Vec<&str> = lines.flat_map(str::split_whitespace).collect();
+        let passwords = parse(&lines.join("\n"), user)?;
+        Ok(Self {
+            path: None,
+            user: user.to_string(),
+            list: Mutex::new(List {
+                version: None,
+                passwords,
+            }),
+        })
+    }
+
     pub fn open(path: PathBuf, user: &str) -> io::Result<Self> {
         let version = version(&path);
         let passwords = read(&path, user)
             .map_err(|e| io::Error::other(format!("{} is not valid: {e}", path.display())))?;
         Ok(Self {
-            path,
+            path: Some(path),
             user: user.to_string(),
             list: Mutex::new(List { version, passwords }),
         })
@@ -105,10 +123,13 @@ impl Clusters {
             .list
             .lock()
             .expect("no thread panics while it has this");
-        let version = version(&self.path);
+        let Some(path) = &self.path else {
+            return list;
+        };
+        let version = version(path);
         if version != list.version {
             list.version = version;
-            match read(&self.path, &self.user) {
+            match read(path, &self.user) {
                 Ok(passwords) => {
                     println!("{} clusters can write now", passwords.len());
                     list.passwords = passwords;
@@ -154,6 +175,16 @@ mod tests {
         assert_eq!(clusters.password("berlin-3").as_deref(), Some("new"));
         fs::write(&path, "paris:secret\n").unwrap();
         assert!(clusters.password("berlin-3").is_none() && clusters.password("paris").is_some());
+    }
+
+    #[test]
+    fn needs_no_file() {
+        let clusters =
+            Clusters::from_text("# all of them\nberlin-3:a:b paris:c\n", "admin").unwrap();
+        assert_eq!(clusters.password("berlin-3").as_deref(), Some("a:b"));
+        assert_eq!(clusters.password("paris").as_deref(), Some("c"));
+        assert!(clusters.password("rome").is_none());
+        assert!(Clusters::from_text("admin:x", "admin").is_err());
     }
 
     #[test]

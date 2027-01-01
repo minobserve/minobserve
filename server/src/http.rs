@@ -173,11 +173,17 @@ pub fn router(engine: Arc<Engine>, config: Config) -> io::Result<Router> {
 }
 
 fn app(engine: Arc<Engine>, config: Config) -> io::Result<App> {
-    let clusters = config.clusters_file.clone();
-    let clusters = clusters.map(|path| Clusters::open(path, &config.user));
+    let clusters = match (&config.clusters_file, &config.clusters) {
+        (Some(path), _) => Some(Clusters::open(path.clone(), &config.user)?),
+        (None, Some(text)) => {
+            let clusters = Clusters::from_text(text, &config.user);
+            Some(clusters.map_err(|e| io::Error::other(format!("MINOBSERVE_CLUSTERS: {e}")))?)
+        }
+        (None, None) => None,
+    };
     Ok(App {
         engine,
-        clusters: clusters.transpose()?.map(Arc::new),
+        clusters: clusters.map(Arc::new),
         attempts: Arc::default(),
         ended: Arc::new(Ended::open(config.data_dir.join("ended_sessions"))?),
         quotas: config.cluster_quota.map(|q| Arc::new(Quotas::new(q))),
