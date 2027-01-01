@@ -306,8 +306,6 @@ fn time(value: &Value) -> Option<i64> {
     })
 }
 
-/// Gives each nested value a field of its own, within limits. Beyond them, objects stay JSON text,
-/// and other values are together in the field [`MORE`].
 /// The form that the name of a field gets.
 pub fn clean_field(name: &str) -> String {
     let chars = name.chars();
@@ -315,6 +313,8 @@ pub fn clean_field(name: &str) -> String {
     chars.flat_map(char::to_lowercase).collect()
 }
 
+/// Gives each nested value a field of its own, within limits. Beyond them, objects stay JSON text,
+/// and other values are together in the field [`MORE`].
 fn flatten(record: Map<String, Value>) -> Map<String, Value> {
     let mut flat = Flat {
         fields: Map::new(),
