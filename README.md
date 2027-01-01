@@ -126,7 +126,7 @@ BIN=... MINIO_BIN=... python3 tests/cloudflare.py # the container for Cloudflare
 ## Releases
 
 A [release](https://github.com/minobserve/minobserve/releases) has archives with the static programs, and
-images at `ghcr.io/minobserve`. To check that an archive or image was built here from the tagged commit:
+images at `ghcr.io/minobserve`. To check that an archive or image was built here:
 
 ```sh
 gh attestation verify minobserve-agent-*.tar.gz --repo minobserve/minobserve
@@ -136,13 +136,21 @@ gh attestation verify oci://ghcr.io/minobserve/minobserve-agent:VERSION --repo m
 Each `.cdx.json` lists the Rust packages in a program, and `THIRD-PARTY.txt.gz` has their licences. In an
 image, it is in `/licenses`.
 
-To make one: set the version in the four `Cargo.toml` and the date in [CHANGELOG.md](CHANGELOG.md), wait
-for CI on `main`, and push the tag, such as `v0.1.0`. A workflow builds it all and leaves a draft, which a
-person checks and publishes. The images are at `ghcr.io` before that, as soon as the workflow ends. So try a
-version such as `0.1.0-rc.1` first.
+To make one:
 
-Once, in the settings on GitHub: give the environment `release` a reviewer, without whom the workflow cannot
-publish anything. After the first release, make the two packages public, since GitHub creates them as private.
+1. Run the workflow [Prepare release](https://github.com/minobserve/minobserve/actions/workflows/prepare.yml)
+   with a version, which needs a section in [CHANGELOG.md](CHANGELOG.md) that is `not released yet`. It opens a
+   pull request with the version, and the date in the changelog. A trial such as `0.1.0-rc.1` leaves the
+   changelog as it is, and should come first.
+2. Merge it. A workflow builds it all and then waits for an approval. Give it after CI has passed on `main`. The
+   images are at `ghcr.io` from then on.
+3. Check the draft of the release, and publish it. This creates the tag, which only admins can do.
+
+Without the workflow, `./version.py prepare VERSION` makes the same changes for a pull request of your own.
+
+Once, in the settings on GitHub: allow Actions to create pull requests, and create the environment `release`
+with a reviewer and only for the branch `main`. Without the reviewer, a merge publishes the images at once.
+After the first release, make the two packages public, since GitHub creates them as private.
 
 ## License
 
