@@ -25,11 +25,13 @@ mod controls;
 mod pages;
 mod query;
 mod state;
+mod theme;
 mod time;
 
 use pages::{login::LoginPage, logs::Logs, metrics::Metrics, overview::Overview};
 use query::Page;
 use state::{Login, State, state};
+use theme::ThemeButton;
 
 #[wasm_bindgen(start)]
 pub fn main() {
@@ -134,6 +136,7 @@ fn Main(orgs: Vec<api::Org>) -> impl IntoView {
             <nav>{tabs.collect_view()}</nav>
             <span class="space"></span>
             {org_picker}
+            <ThemeButton />
             <button type="button" on:click=log_out>"Log out"</button>
         </header>
         <main>

@@ -14,6 +14,8 @@
   color: var(--text);
   background: var(--page);
 }
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
 .s0 { --series: light-dark(#257de0, #338ced); }
 .s1 { --series: light-dark(#f47230, #e76624); }
 .s2 { --series: light-dark(#00b894, #00a888); }
@@ -32,6 +34,7 @@ header { padding: 8px 16px; background: var(--surface); border-bottom: 1px solid
 nav { display: flex; gap: 4px; margin-left: 12px; }
 nav button { border-color: transparent; background: none; }
 nav button[aria-current] { color: var(--accent); font-weight: 600; border-bottom-color: var(--accent); border-radius: 0; }
+button.theme { min-width: 9.5em; }
 .space { flex: 1; }
 main { max-width: 1400px; margin: 0 auto; padding: 16px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
 section, .tile { padding: 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }

@@ -20,6 +20,7 @@ use crate::{
     api::{self, Error},
     check_login,
     state::state,
+    theme::ThemeButton,
 };
 
 #[component]
@@ -54,7 +55,7 @@ pub fn LoginPage() -> impl IntoView {
             </label>
             <button class="primary" disabled=is_waiting>"Log in"</button>
             {move || problem.get().map(|text| view! { <p class="problem" role="alert">{text}</p> })}
-            <SourceLink />
+            <div class="controls"><SourceLink /><span class="space"></span><ThemeButton /></div>
         </form>
     }
 }
