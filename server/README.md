@@ -17,7 +17,7 @@ TLS: put it behind a proxy if others can reach the network.
 | `MINOBSERVE_GATEWAY_PASSWORD` | off | lets a gateway name the cluster, see [below](#client-certificates) |
 | `MINOBSERVE_CLUSTER_HEADER` | `x-mo-cluster` | the header in which it does so |
 | `MINOBSERVE_CLIENT_IP_HEADER` | off | the header in which a proxy puts the address of the client, see [below](#logins-and-connections) |
-| `MINOBSERVE_MAX_CONNECTIONS` | 1024 | fewer if the limit for open files is low |
+| `MINOBSERVE_MAX_CONNECTIONS` | 1024 | at least 1, and fewer than set if the limit for open files is low |
 | `MINOBSERVE_ADDR`, `MINOBSERVE_PORT` | `0.0.0.0`, `5080` | |
 | `MINOBSERVE_DATA_DIR` | `./data/`, in the image `/data` | |
 | `MINOBSERVE_MAX_DISK_MB` | 80% of the free space at the start | the oldest records make room for new ones |
@@ -177,7 +177,7 @@ keys of an R2 token that can read and write the bucket. So far this is tested wi
 
 ## API
 
-All but the login and `/healthz` need basic auth, or the cookie of the login. The login of a
+All but the login and `/healthz` and `/writez` need basic auth, or the cookie of the login. The login of a
 [cluster](#clusters) is enough for the first two.
 
 | Request | |

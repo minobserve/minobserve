@@ -414,20 +414,24 @@ async fn log_out(State(app): State<App>, headers: HeaderMap) -> Response {
     ([(header::SET_COOKIE, cookie)], status).into_response()
 }
 
+/// The reason is only in the log, since this needs no login.
+fn write_status(is_ok: bool) -> Json<Value> {
+    Json(json!({ "status": if is_ok { "ok" } else { "writes fail" } }))
+}
+
 /// Whether the server runs. While writes fail, it still does, and a restart would not help.
 async fn health(State(app): State<App>) -> Json<Value> {
-    // the reason is only in the log, since this needs no login
-    let is_ok = app.engine.write_error().is_none();
-    Json(json!({ "status": if is_ok { "ok" } else { "writes fail" } }))
+    write_status(app.engine.write_error().is_none())
 }
 
 /// Whether the last write has worked.
 async fn ready(State(app): State<App>) -> Response {
-    let status = match app.engine.write_error() {
-        Some(_) => StatusCode::SERVICE_UNAVAILABLE,
-        None => StatusCode::OK,
+    let is_ok = app.engine.write_error().is_none();
+    let status = match is_ok {
+        true => StatusCode::OK,
+        false => StatusCode::SERVICE_UNAVAILABLE,
     };
-    (status, health(State(app)).await).into_response()
+    (status, write_status(is_ok)).into_response()
 }
 
 /// Keeps the UI out of the frames of other sites, and browsers from guessing types.
