@@ -5,7 +5,7 @@ use std::{
     borrow::Cow,
     fs::{self, File},
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Mutex,
     time::SystemTime,
 };
@@ -19,15 +19,28 @@ use crate::{
 /// two of them, and keeps a server that refuses all of them from getting many requests.
 const MAX_SEARCHES: usize = 64;
 
+/// The name of a file that is not complete yet.
+const NEW: &str = "new";
+
 /// A directory with what the server has refused.
 pub struct Refused {
     dir: PathBuf,
     max_size: u64,
+    /// Makes the names in a directory last, which a test lets fail.
+    sync_dir: fn(&Path) -> io::Result<()>,
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
 }
 
 impl Refused {
     pub fn new(dir: PathBuf, max_size: u64) -> Self {
-        Self { dir, max_size }
+        Self {
+            dir,
+            max_size,
+            sync_dir,
+        }
     }
 
     /// Those that are there, the oldest first.
@@ -48,17 +61,27 @@ impl Refused {
     }
 
     fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        let new = self.dir.join("new");
+        let new = self.dir.join(NEW);
         let mut file = File::create(&new)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&new, self.dir.join(name))?;
-        File::open(&self.dir)?.sync_all()
+        (self.sync_dir)(&self.dir)
+    }
+
+    /// Deletes what is left of a write that did not finish, which would take the place of others.
+    fn clean(&self) -> io::Result<()> {
+        match fs::remove_file(self.dir.join(NEW)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
     }
 
     /// Returns once the body is safe on the disk. The same body again changes nothing.
     fn keep(&self, kind: Kind, body: &[u8], reason: &str) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
+        // another try may have created it, and then failed
+        self.dir.parent().map_or(Ok(()), self.sync_dir)?;
         let (bytes, end) = match kind {
             Kind::Logs => (zstd::decode_all(body)?, "json"),
             // can be sent again as it is
@@ -67,8 +90,9 @@ impl Refused {
         let name = format!("{:08x}-{}.{end}", crc32fast::hash(&bytes), bytes.len());
         let path = self.dir.join(&name);
         if path.exists() {
-            return Ok(());
+            return (self.sync_dir)(&self.dir);
         }
+        self.clean()?;
         let mut files = self.files()?;
         let mut size: u64 = files.iter().map(|(_, size, _)| size).sum();
         while size + bytes.len() as u64 > self.max_size && !files.is_empty() {
@@ -77,6 +101,7 @@ impl Refused {
             size -= freed;
         }
         while let Err(error) = self.write(&name, &bytes) {
+            self.clean()?;
             // the queue gets smaller only after this, so a full disk must not stop it
             if error.kind() != io::ErrorKind::StorageFull || files.is_empty() {
                 return Err(error);
@@ -228,8 +253,10 @@ mod tests {
     use std::{
         io::{BufRead, BufReader, Read},
         net::TcpListener,
-        path::Path,
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
         thread,
     };
 
@@ -420,6 +447,32 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_stays_until_what_is_put_aside_is_durable() {
+        static LEFT: AtomicUsize = AtomicUsize::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        // the directory above, the file, and then both again for the file that is there already
+        for works in 0..4 {
+            LEFT.store(works, Ordering::Relaxed);
+            let mut refused = Refused::new(dir.path().join(works.to_string()), 1 << 20);
+            refused.sync_dir = |dir| {
+                let left = LEFT.load(Ordering::Relaxed);
+                LEFT.store(left.wrapping_sub(1), Ordering::Relaxed);
+                match left {
+                    0 => Err(io::Error::other("no sync")),
+                    _ => sync_dir(dir),
+                }
+            };
+            let (client, _) = serve(|_| reply(400));
+            let delivery = Delivery::new(&client, &refused);
+            let batch = logs(&lines(1));
+            assert_eq!(delivery.send(&batch).is_ok(), works >= 2);
+            assert_eq!(delivery.send(&batch).is_ok(), works < 2);
+            delivery.send(&batch).unwrap();
+            assert_eq!(texts(&refused.dir), lines(1));
+        }
+    }
+
+    #[test]
     fn what_is_put_aside_has_a_limit() {
         let dir = tempfile::tempdir().unwrap();
         let refused = Refused::new(dir.path().join("refused"), 100);
@@ -434,6 +487,13 @@ mod tests {
             .iter()
             .for_each(|text| keep(&text.repeat(40)));
         assert_eq!(texts(&refused.dir), texts_of(&["b", "c"]));
+        // what a crash has left does not count
+        fs::write(refused.dir.join(NEW), "x".repeat(90)).unwrap();
+        keep(&"c".repeat(20));
+        assert_eq!(
+            texts(&refused.dir),
+            ["b".repeat(40), "c".repeat(20), "c".repeat(40)]
+        );
         keep(&"d".repeat(1000));
         assert_eq!(texts(&refused.dir), ["d".repeat(1000)]);
     }

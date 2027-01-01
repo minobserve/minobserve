@@ -99,7 +99,9 @@ fn read_entry(r: &Vec<u8>) -> (found: Read)
     if kind == BATCH { Read::Batch(id, payload) } else { Read::State(id, payload) }
 }
 
-/// Whether the server has said that this payload is safe there.
+/// Whether each record of this payload is safe: the server has said that it has the record, or that it
+/// will never take it, and then the record is in a file that is synced. What happens to such files
+/// later is not part of the proofs.
 pub uninterp spec fn received(payload: Seq<u8>) -> bool;
 
 /// A batch on its way to the server.
@@ -108,7 +110,7 @@ pub struct Item {
     payload: Vec<u8>,
 }
 
-/// Shows that the server has a batch. Only `Item::deliver` makes one.
+/// Shows that a batch is safe without the queue. Only `Item::deliver` makes one.
 pub struct Receipt {
     id: u64,
     payload: Vec<u8>,
@@ -121,8 +123,8 @@ impl Receipt {
 }
 
 impl Item {
-    /// Sends the payload. The function must return true only if the server has answered that the
-    /// payload is safe there; the proofs rely on this.
+    /// Sends the payload. The function must return true only if the payload is `received`; the
+    /// proofs rely on this.
     pub fn deliver<F: FnOnce(&[u8]) -> bool>(self, send: F) -> (result: Option<Receipt>)
         requires
             forall|bytes: &[u8]| #[trigger] send.requires((bytes,)),
