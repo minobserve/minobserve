@@ -49,9 +49,10 @@ arrive twice.
 
 ## Logins and connections
 
-- An address can try 10 wrong passwords for the main login, and one more every 6 seconds. After that it
-  gets status 429. Failed logins are in the log of the server. The logins of clusters have no such
-  limit, so that nobody can keep agents out by failing on purpose. Give them long random passwords.
+- An address can try 10 wrong names or passwords, and one more every 6 seconds. After that it gets
+  status 429, also for the main login. Failed logins are in the log of the server. The right logins of
+  clusters always work, so that nobody can keep agents out by failing on purpose. Give them long random
+  passwords.
 - Behind a proxy, all clients have the address of the proxy. With `MINOBSERVE_CLIENT_IP_HEADER`, the
   server takes it from this header, such as `X-Real-IP`. The proxy has to set it in each request, since
   otherwise a client can choose its address.
