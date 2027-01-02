@@ -69,6 +69,14 @@ fn delete(result: io::Result<()>) {
     }
 }
 
+/// The version of a manifest. A file that a crash left before it got its name has none: there,
+/// more follows after the ending, which Lance would overlook.
+pub fn manifest_version(name: &str) -> Option<u64> {
+    let is_complete = name.ends_with(".manifest");
+    let version = ManifestNamingScheme::V2.parse_version(name);
+    version.filter(|_| is_complete)
+}
+
 pub fn write_synced(dir: &std::path::Path, name: &str, content: &[u8]) -> io::Result<()> {
     let new = dir.join(format!("{name}.new"));
     fs::write(&new, content)?;
@@ -102,7 +110,7 @@ impl Files {
     pub async fn read_manifest(&self) -> Result<Option<Manifest>> {
         let mut newest = None;
         for name in self.names("_versions")? {
-            newest = newest.max(ManifestNamingScheme::V2.parse_version(&name));
+            newest = newest.max(manifest_version(&name));
         }
         let Some(version) = newest else {
             return Ok(None);
@@ -134,7 +142,7 @@ impl Files {
         let path = ManifestNamingScheme::V2.manifest_path(&self.root, manifest.version);
         write_manifest_file_to_path(&self.store, &mut manifest, None, &path, None).await?;
         for name in self.names("_versions").unwrap_or_default() {
-            let version = ManifestNamingScheme::V2.parse_version(&name);
+            let version = manifest_version(&name);
             if version.is_some_and(|version| version < manifest.version) {
                 delete(fs::remove_file(self.dir.join("_versions").join(name)));
             }
@@ -170,7 +178,7 @@ impl Files {
             }
         }
         for name in self.names("_versions")? {
-            if ManifestNamingScheme::V2.parse_version(&name).is_none() {
+            if manifest_version(&name).is_none() {
                 delete(fs::remove_file(self.dir.join("_versions").join(name)));
             }
         }

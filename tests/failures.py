@@ -287,6 +287,9 @@ try:
 finally:
     is_writing = False
     for program in (agent, server):
+        if status:
+            with open(program.log.name, errors="replace") as file:
+                print(f"--- the end of {program.name}.log", *file.read().splitlines()[-30:], sep="\n")
         if program.process and program.process.poll() is None:
             program.kill()
         run("umount", program.dir)

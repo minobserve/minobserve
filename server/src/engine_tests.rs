@@ -190,6 +190,37 @@ pub(super) async fn stop(engine: Arc<Engine>) {
     engine._lock.unlock().unwrap();
 }
 
+/// A manifest gets its name only once it is complete. A crash right before leaves it with a `#`.
+#[tokio::test]
+async fn starts_after_a_crash_while_it_wrote_a_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let versions = dir.path().join("logs/o/s/_versions");
+    let names = || {
+        let names = fs::read_dir(&versions).unwrap();
+        let names = names.map(|name| name.unwrap().file_name().into_string().unwrap());
+        names.collect::<Vec<_>>()
+    };
+    for round in 0..3 {
+        let engine = Engine::open(config(dir.path())).await.unwrap();
+        assert!(round == 0 || names().iter().all(|name| !name.contains('#')));
+        write(&engine, json!([log(round)])).await;
+        // in the first round, there is no older manifest
+        if round > 0 {
+            engine.flush(&mut None).await.unwrap();
+        }
+        let expected: Vec<i64> = (0..=round).collect();
+        assert_eq!(numbers(&search(&engine, "").await), expected);
+        stop(engine).await;
+        fs::create_dir_all(&versions).unwrap();
+        // later versions have smaller numbers
+        let newest = names().iter().map(|name| name[..20].parse().unwrap()).min();
+        let next = newest.unwrap_or(u64::MAX) - 1;
+        fs::write(versions.join(format!("{next:020}.manifest#1")), "x").unwrap();
+    }
+    let engine = Engine::open(config(dir.path())).await.unwrap();
+    assert_eq!(numbers(&search(&engine, "").await), [0, 1, 2]);
+}
+
 #[tokio::test]
 async fn a_failed_flush_keeps_everything() {
     let dir = tempfile::tempdir().unwrap();
