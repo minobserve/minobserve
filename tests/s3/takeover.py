@@ -125,7 +125,8 @@ status = 1
 try:
     minio = start([os.environ["MINIO_BIN"], "server", "--address", f"127.0.0.1:{S3}", f"{work}/s3"], "minio")
     wait_for("MinIO", lambda: urllib.request.urlopen(f"http://127.0.0.1:{S3}/minio/health/live", timeout=2))
-    subprocess.run(["curl", "-sf", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", "root:password1",
+    # MinIO is alive a moment before it takes requests, and replies with 503 until then
+    subprocess.run(["curl", "-sf", "--retry", "9", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", "root:password1",
                     "-X", "PUT", f"http://127.0.0.1:{S3}/edge"], env=env, check=True)
     servers.append(Server())
     writers = [threading.Thread(target=write, args=(i,), daemon=True) for i in range(4)]
