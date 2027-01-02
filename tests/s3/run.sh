@@ -79,7 +79,8 @@ MINIO_ROOT_USER=root MINIO_ROOT_PASSWORD=password1 \
     "$MINIO_BIN" server --certs-dir "$work/certs" --address 127.0.0.1:9000 "$work/s3" >"$work/minio.log" 2>&1 &
 minio=$!
 wait_for curl -sf --cacert "$work/ca.crt" https://127.0.0.1:9000/minio/health/live
-curl -sf --cacert "$work/ca.crt" --aws-sigv4 aws:amz:us-east-1:s3 --user root:password1 \
+# MinIO is alive a moment before it takes requests, and replies with 503 until then
+wait_for curl -sf --cacert "$work/ca.crt" --aws-sigv4 aws:amz:us-east-1:s3 --user root:password1 \
     -X PUT https://127.0.0.1:9000/edge
 wait_for grep -q arn:minio "$work/minio.log"
 role=$(grep -o 'arn:minio:iam:[^ ]*' "$work/minio.log" | head -1)

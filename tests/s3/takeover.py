@@ -60,9 +60,11 @@ def wait_for(what, check):
     end = time.time() + 60
     while time.time() < end:
         try:
-            return check()
+            if result := check():
+                return result
         except OSError:
-            time.sleep(0.1)
+            pass
+        time.sleep(0.1)
     raise SystemExit(f"waited too long for {what}")
 
 
@@ -125,8 +127,10 @@ status = 1
 try:
     minio = start([os.environ["MINIO_BIN"], "server", "--address", f"127.0.0.1:{S3}", f"{work}/s3"], "minio")
     wait_for("MinIO", lambda: urllib.request.urlopen(f"http://127.0.0.1:{S3}/minio/health/live", timeout=2))
-    subprocess.run(["curl", "-sf", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", "root:password1",
-                    "-X", "PUT", f"http://127.0.0.1:{S3}/edge"], env=env, check=True)
+    # MinIO is alive a moment before it takes requests, and replies with 503 until then
+    create = ["curl", "-sf", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", "root:password1",
+              "-X", "PUT", f"http://127.0.0.1:{S3}/edge"]
+    wait_for("the bucket", lambda: subprocess.run(create, env=env).returncode == 0)
     servers.append(Server())
     writers = [threading.Thread(target=write, args=(i,), daemon=True) for i in range(4)]
     for writer in writers:

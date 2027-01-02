@@ -122,6 +122,42 @@ def found():
     return seen, total
 
 
+def query(call, seconds=90):
+    """The reply to a query. Only a 503 may come before it, if the Worker lost its connection to the
+    container, as after a kill. Any other failure is one of the server."""
+    end = time.time() + seconds
+    while True:
+        status, reply = call("api/default/prometheus/api/v1/query?query=up", "admin:secret")
+        if status == 200:
+            return json.loads(reply)
+        assert status == 503 and time.time() < end, (status, reply)
+        print("the query has to wait:", reply.decode(), flush=True)
+        time.sleep(0.5)
+
+
+def test_query():
+    def ask(*replies, seconds=90):
+        rest = iter(replies)
+
+        def call(*_):
+            if isinstance(reply := next(rest), Exception):
+                raise reply
+            return reply
+
+        try:
+            return query(call, seconds)
+        except (AssertionError, ValueError, OSError) as error:
+            return type(error)
+
+    good, away = (200, b'{"data": 1}'), (503, b"a test of the test")
+    assert ask(away, good) == {"data": 1}
+    assert ask((200, b""), good) is json.JSONDecodeError
+    assert ask((400, b"{}"), good) is AssertionError
+    assert ask(ConnectionResetError(), good) is ConnectionResetError
+    assert ask(away, good, seconds=0) is AssertionError
+
+
+test_query()
 status = 1
 try:
     if containers():
@@ -142,8 +178,10 @@ try:
 
     minio = start([os.environ["MINIO_BIN"], "server", "--address", f"0.0.0.0:{S3}", f"{work}/s3"], "minio")
     wait_for("MinIO", lambda: urllib.request.urlopen(f"http://127.0.0.1:{S3}/minio/health/live", timeout=2))
-    subprocess.run(["curl", "-sf", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", "root:password1",
-                    "-X", "PUT", f"http://127.0.0.1:{S3}/minobserve"], env=env, check=True)
+    # MinIO is alive a moment before it takes requests, and replies with 503 until then
+    create = ["curl", "-sf", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", "root:password1",
+              "-X", "PUT", f"http://127.0.0.1:{S3}/minobserve"]
+    wait_for("the bucket", lambda: subprocess.run(create, env=env).returncode == 0)
     wrangler = os.environ.get("WRANGLER", "npx wrangler").split()
     start([*wrangler, "dev", "--port", str(PORT)], "wrangler", app)
     wait_for("wrangler", lambda: call("nothing")[0] == 404)
@@ -198,13 +236,18 @@ try:
     subprocess.run(["docker", "kill", *containers()], check=True, stdout=subprocess.DEVNULL)
     seen, total = wait_for("all lines after a kill", lambda: (r := found())[0] and r)
     print(f"{written} lines written, {len(set(range(written)) - seen)} lost, {total - len(seen)} more than once")
-    reply = json.loads(call("api/default/prometheus/api/v1/query?query=up", "admin:secret")[1])
+    reply = query(call)
     assert reply["data"]["result"][0]["metric"]["cluster"] == "berlin-3", reply
     if seen == set(range(written)):
         print("OK")
         status = 0
 finally:
     is_over = True
+    # the directory is gone after a run in CI
+    for name in ["wrangler", "agent"] if status else []:
+        if os.path.exists(f"{work}/{name}.log"):
+            with open(f"{work}/{name}.log", errors="replace") as file:
+                print(f"--- the end of {name}.log", *file.read().splitlines()[-60:], sep="\n", flush=True)
     for process in reversed(processes):
         try:
             os.killpg(process.pid, signal.SIGTERM)
