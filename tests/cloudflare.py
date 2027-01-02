@@ -122,6 +122,16 @@ def found():
     return seen, total
 
 
+def query():
+    """The reply, or nothing if the container is not there. Any other failure is one of the server."""
+    status, reply = call("api/default/prometheus/api/v1/query?query=up", "admin:secret")
+    if status == 503:
+        print("the query has to wait:", reply.decode(), flush=True)
+        return None
+    assert status == 200, (status, reply)
+    return reply
+
+
 status = 1
 try:
     if containers():
@@ -198,13 +208,18 @@ try:
     subprocess.run(["docker", "kill", *containers()], check=True, stdout=subprocess.DEVNULL)
     seen, total = wait_for("all lines after a kill", lambda: (r := found())[0] and r)
     print(f"{written} lines written, {len(set(range(written)) - seen)} lost, {total - len(seen)} more than once")
-    reply = json.loads(call("api/default/prometheus/api/v1/query?query=up", "admin:secret")[1])
+    reply = json.loads(wait_for("a reply to a query", query))
     assert reply["data"]["result"][0]["metric"]["cluster"] == "berlin-3", reply
     if seen == set(range(written)):
         print("OK")
         status = 0
 finally:
     is_over = True
+    # the directory is gone after a run in CI
+    for name in ["wrangler", "agent"] if status else []:
+        if os.path.exists(f"{work}/{name}.log"):
+            with open(f"{work}/{name}.log", errors="replace") as file:
+                print(f"--- the end of {name}.log", *file.read().splitlines()[-60:], sep="\n", flush=True)
     for process in reversed(processes):
         try:
             os.killpg(process.pid, signal.SIGTERM)
