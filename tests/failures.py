@@ -267,8 +267,8 @@ try:
             seen, lost = missing()
         except OSError as error:
             print("The server does not reply:", error)
-    assert lost is not None, "the server does not reply"
     print(", ".join(f"{count}x {event}" for event, count in sorted(events.items())))
+    assert lost is not None, "the server does not reply"
     twice = sum(seen.values()) - len(seen)
     print(f"{sum(written)} lines written, {len(lost)} lost, {twice} more than once")
     scrapes = seen_scrapes()
@@ -287,6 +287,9 @@ try:
 finally:
     is_writing = False
     for program in (agent, server):
+        if status:
+            with open(program.log.name, errors="replace") as file:
+                print(f"--- the end of {program.name}.log", *file.read().splitlines()[-30:], sep="\n")
         if program.process and program.process.poll() is None:
             program.kill()
         run("umount", program.dir)

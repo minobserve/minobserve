@@ -36,7 +36,10 @@ use tokio::io::AsyncReadExt;
 use url::Url;
 use uuid::Uuid;
 
-use crate::{files::write_synced, remote_log::Claim};
+use crate::{
+    files::{manifest_version, write_synced},
+    remote_log::Claim,
+};
 
 /// The smallest part that S3 takes.
 const PART: usize = 5 << 20;
@@ -295,9 +298,7 @@ impl Remote {
 
     async fn newest_version(&self) -> Result<Option<u64>> {
         let names = self.names("_versions").await?;
-        let versions = names
-            .iter()
-            .filter_map(|name| ManifestNamingScheme::V2.parse_version(name));
+        let versions = names.iter().filter_map(|name| manifest_version(name));
         Ok(versions.max())
     }
 
@@ -317,7 +318,7 @@ impl Remote {
 
     pub async fn delete_versions_before(&self, newest: u64) -> Result<()> {
         for name in self.names("_versions").await? {
-            let version = ManifestNamingScheme::V2.parse_version(&name);
+            let version = manifest_version(&name);
             if version.is_some_and(|version| version < newest) {
                 self.delete("_versions", &name).await?;
             }
