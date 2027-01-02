@@ -24,7 +24,8 @@ from collections import Counter
 BIN = os.path.abspath(sys.argv[1])
 SECONDS = int(sys.argv[2]) if len(sys.argv) > 2 else 60
 SEED = int(sys.argv[3]) if len(sys.argv) > 3 else random.randrange(10**6)
-PORT, METRICS_PORT = 20000 + os.getpid() % 10000, 30000 + os.getpid() % 10000
+# below those that Linux gives to outgoing connections
+PORT, METRICS_PORT = 20000 + os.getpid() % 10000, 10000 + os.getpid() % 10000
 URL = f"http://127.0.0.1:{PORT}"
 # The agent has this login, and claims to be another cluster.
 CLUSTER = "edge-1"
@@ -216,6 +217,43 @@ def missing_scrapes(until):
     return sorted(expected - seen_scrapes())
 
 
+def wait_for_all(look, seconds=60, pause=2):
+    """Looks until nothing is missing. A look counts only if the server gave each of its replies."""
+    deadline, found = time.time() + seconds, None
+    while time.time() < deadline and (found is None or found[1] or found[2]):
+        time.sleep(pause)
+        found = None
+        try:
+            found = look()
+        except OSError as error:
+            print("The server does not reply:", error)
+    assert found is not None, "the server does not reply"
+    return found
+
+
+def test_wait_for_all():
+    def wait(*looks, **settings):
+        rest = iter(looks)
+
+        def look():
+            if isinstance(result := next(rest, looks[-1]), Exception):
+                raise result
+            return result
+
+        try:
+            return wait_for_all(look, **settings)
+        except AssertionError:
+            return None
+
+    away, no_line, no_scrape, good = OSError("a test of the test"), ({}, [1], []), ({}, [], [1]), ({}, [], [])
+    assert wait(away, no_line, no_scrape, good, pause=0) == good
+    # what an earlier look found does not count
+    assert wait(no_line, away, good, pause=0) == good
+    assert wait(no_line, away, seconds=0.05, pause=0.02) is None
+    assert wait(no_scrape, seconds=0.05, pause=0.02) == no_scrape
+
+
+test_wait_for_all()
 os.mkdir(work + "/logs")
 with open(work + "/clusters", "w") as clusters:
     clusters.write(f"{CLUSTER}:cluster-secret\n")
@@ -265,22 +303,17 @@ try:
             program.start()
     is_writing = False
     writer.join()
+    print(", ".join(f"{count}x {event}" for event, count in sorted(events.items())))
     end = time.time()
-    deadline = end + 60
-    seen, lost, lost_scrapes = {}, None, None
-    # scrapes wait behind the lines in the queue, so they can be later
-    while time.time() < deadline and (lost != [] or lost_scrapes != []):
-        time.sleep(2)
+
+    def look():
         for program in (agent, server):
             if program.process.poll() is not None:
                 program.start()
-        try:
-            seen, lost = missing()
-            lost_scrapes = missing_scrapes(end)
-        except OSError as error:
-            print("The server does not reply:", error)
-    print(", ".join(f"{count}x {event}" for event, count in sorted(events.items())))
-    assert lost_scrapes is not None, "the server does not reply"
+        # scrapes wait behind the lines in the queue, so they can be later
+        return *missing(), missing_scrapes(end)
+
+    seen, lost, lost_scrapes = wait_for_all(look)
     twice = sum(seen.values()) - len(seen)
     print(f"{sum(written)} lines written, {len(lost)} lost, {twice} more than once")
     print(f"{len(Metrics.served)} scrapes served, {len(lost_scrapes)} lost", lost_scrapes[:9])
