@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="186" height="20" role="img" aria-label="proof coverage of core: 70%">
+<title>proof coverage of core: 70% (384 of 546 lines)</title>
+<clipPath id="r"><rect width="186" height="20" rx="3"/></clipPath>
+<g clip-path="url(#r)"><rect width="148" height="20" fill="#444c56"/><rect x="148" width="38" height="20" fill="#8a6100"/></g>
+<g fill="#fff" text-anchor="middle" font-family="Verdana,DejaVu Sans,sans-serif" font-size="11">
+<text x="74.0" y="14" textLength="136">proof coverage of core</text><text x="167.0" y="14" textLength="26">70%</text>
+</g></svg>
