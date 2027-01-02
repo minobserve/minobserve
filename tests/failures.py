@@ -20,6 +20,7 @@ import threading
 import time
 import urllib.request
 from collections import Counter
+from unittest import mock
 
 BIN = os.path.abspath(sys.argv[1])
 SECONDS = int(sys.argv[2]) if len(sys.argv) > 2 else 60
@@ -217,11 +218,11 @@ def missing_scrapes(until):
     return sorted(expected - seen_scrapes())
 
 
-def wait_for_all(look, seconds=60, pause=2):
+def wait_for_all(look):
     """Looks until nothing is missing. A look counts only if the server gave each of its replies."""
-    deadline, found = time.time() + seconds, None
+    deadline, found = time.time() + 60, None
     while time.time() < deadline and (found is None or found[1] or found[2]):
-        time.sleep(pause)
+        time.sleep(2)
         found = None
         try:
             found = look()
@@ -232,25 +233,34 @@ def wait_for_all(look, seconds=60, pause=2):
 
 
 def test_wait_for_all():
-    def wait(*looks, **settings):
-        rest = iter(looks)
+    def wait(*replies):
+        """What it returns, and how often it looked. The last reply stays."""
+        now, looks = 0, 0
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
 
         def look():
-            if isinstance(result := next(rest, looks[-1]), Exception):
-                raise result
-            return result
+            nonlocal looks
+            looks += 1
+            if isinstance(reply := replies[min(looks, len(replies)) - 1], Exception):
+                raise reply
+            return reply
 
-        try:
-            return wait_for_all(look, **settings)
-        except AssertionError:
-            return None
+        # its own clock, so that a busy machine changes nothing
+        with mock.patch.multiple(time, time=lambda: now, sleep=sleep), mock.patch("builtins.print"):
+            try:
+                return wait_for_all(look), looks
+            except AssertionError:
+                return None, looks
 
-    away, no_line, no_scrape, good = OSError("a test of the test"), ({}, [1], []), ({}, [], [1]), ({}, [], [])
-    assert wait(away, no_line, no_scrape, good, pause=0) == good
+    away, no_line, no_scrape, good = OSError(), ({}, [1], []), ({}, [], [1]), ({}, [], [])
+    assert wait(away, no_line, no_scrape, good) == (good, 4)
     # what an earlier look found does not count
-    assert wait(no_line, away, good, pause=0) == good
-    assert wait(no_line, away, seconds=0.05, pause=0.02) is None
-    assert wait(no_scrape, seconds=0.05, pause=0.02) == no_scrape
+    assert wait(no_line, away, good) == (good, 3)
+    assert wait(no_line, away) == (None, 30)
+    assert wait(no_scrape) == (no_scrape, 30)
 
 
 test_wait_for_all()
