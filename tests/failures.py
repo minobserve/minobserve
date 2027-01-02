@@ -207,6 +207,15 @@ def missing():
     return seen, lost
 
 
+def missing_scrapes(until):
+    """Of those before this time, without what only the memory of the agent had when it stopped."""
+    expected = {
+        n for n, at in enumerate(Metrics.served, 1)
+        if at < until and not any(a < at < b + 0.1 for a, b in agent.stops)
+    }
+    return sorted(expected - seen_scrapes())
+
+
 os.mkdir(work + "/logs")
 with open(work + "/clusters", "w") as clusters:
     clusters.write(f"{CLUSTER}:cluster-secret\n")
@@ -256,27 +265,24 @@ try:
             program.start()
     is_writing = False
     writer.join()
-    deadline = time.time() + 60
-    seen, lost = {}, None
-    while time.time() < deadline and lost != []:
+    end = time.time()
+    deadline = end + 60
+    seen, lost, lost_scrapes = {}, None, None
+    # scrapes wait behind the lines in the queue, so they can be later
+    while time.time() < deadline and (lost != [] or lost_scrapes != []):
         time.sleep(2)
         for program in (agent, server):
             if program.process.poll() is not None:
                 program.start()
         try:
             seen, lost = missing()
+            lost_scrapes = missing_scrapes(end)
         except OSError as error:
             print("The server does not reply:", error)
     print(", ".join(f"{count}x {event}" for event, count in sorted(events.items())))
-    assert lost is not None, "the server does not reply"
+    assert lost_scrapes is not None, "the server does not reply"
     twice = sum(seen.values()) - len(seen)
     print(f"{sum(written)} lines written, {len(lost)} lost, {twice} more than once")
-    scrapes = seen_scrapes()
-    expected = {
-        n for n, at in enumerate(Metrics.served, 1)
-        if at < time.time() - 3 and not any(a < at < b + 0.1 for a, b in agent.stops)
-    }
-    lost_scrapes = sorted(expected - scrapes)
     print(f"{len(Metrics.served)} scrapes served, {len(lost_scrapes)} lost", lost_scrapes[:9])
     for program in (agent, server):
         with open(f"/proc/{program.process.pid}/status") as file:
