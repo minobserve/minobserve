@@ -20,11 +20,13 @@ import threading
 import time
 import urllib.request
 from collections import Counter
+from unittest import mock
 
 BIN = os.path.abspath(sys.argv[1])
 SECONDS = int(sys.argv[2]) if len(sys.argv) > 2 else 60
 SEED = int(sys.argv[3]) if len(sys.argv) > 3 else random.randrange(10**6)
-PORT, METRICS_PORT = 20000 + os.getpid() % 10000, 30000 + os.getpid() % 10000
+# below those that Linux gives to outgoing connections
+PORT, METRICS_PORT = 20000 + os.getpid() % 10000, 10000 + os.getpid() % 10000
 URL = f"http://127.0.0.1:{PORT}"
 # The agent has this login, and claims to be another cluster.
 CLUSTER = "edge-1"
@@ -207,6 +209,61 @@ def missing():
     return seen, lost
 
 
+def missing_scrapes(until):
+    """Of those before this time, without what only the memory of the agent had when it stopped."""
+    expected = {
+        n for n, at in enumerate(Metrics.served, 1)
+        if at < until and not any(a < at < b + 0.1 for a, b in agent.stops)
+    }
+    return sorted(expected - seen_scrapes())
+
+
+def wait_for_all(look):
+    """Looks until nothing is missing. A look counts only if the server gave each of its replies."""
+    deadline, found = time.time() + 60, None
+    while time.time() < deadline and (found is None or found[1] or found[2]):
+        time.sleep(2)
+        found = None
+        try:
+            found = look()
+        except OSError as error:
+            print("The server does not reply:", error)
+    assert found is not None, "the server does not reply"
+    return found
+
+
+def test_wait_for_all():
+    def wait(*replies):
+        """What it returns, and how often it looked. The last reply stays."""
+        now, looks = 0, 0
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        def look():
+            nonlocal looks
+            looks += 1
+            if isinstance(reply := replies[min(looks, len(replies)) - 1], Exception):
+                raise reply
+            return reply
+
+        # its own clock, so that a busy machine changes nothing
+        with mock.patch.multiple(time, time=lambda: now, sleep=sleep), mock.patch("builtins.print"):
+            try:
+                return wait_for_all(look), looks
+            except AssertionError:
+                return None, looks
+
+    away, no_line, no_scrape, good = OSError(), ({}, [1], []), ({}, [], [1]), ({}, [], [])
+    assert wait(away, no_line, no_scrape, good) == (good, 4)
+    # what an earlier look found does not count
+    assert wait(no_line, away, good) == (good, 3)
+    assert wait(no_line, away) == (None, 30)
+    assert wait(no_scrape) == (no_scrape, 30)
+
+
+test_wait_for_all()
 os.mkdir(work + "/logs")
 with open(work + "/clusters", "w") as clusters:
     clusters.write(f"{CLUSTER}:cluster-secret\n")
@@ -256,27 +313,19 @@ try:
             program.start()
     is_writing = False
     writer.join()
-    deadline = time.time() + 60
-    seen, lost = {}, None
-    while time.time() < deadline and lost != []:
-        time.sleep(2)
+    print(", ".join(f"{count}x {event}" for event, count in sorted(events.items())))
+    end = time.time()
+
+    def look():
         for program in (agent, server):
             if program.process.poll() is not None:
                 program.start()
-        try:
-            seen, lost = missing()
-        except OSError as error:
-            print("The server does not reply:", error)
-    print(", ".join(f"{count}x {event}" for event, count in sorted(events.items())))
-    assert lost is not None, "the server does not reply"
+        # scrapes wait behind the lines in the queue, so they can be later
+        return *missing(), missing_scrapes(end)
+
+    seen, lost, lost_scrapes = wait_for_all(look)
     twice = sum(seen.values()) - len(seen)
     print(f"{sum(written)} lines written, {len(lost)} lost, {twice} more than once")
-    scrapes = seen_scrapes()
-    expected = {
-        n for n, at in enumerate(Metrics.served, 1)
-        if at < time.time() - 3 and not any(a < at < b + 0.1 for a, b in agent.stops)
-    }
-    lost_scrapes = sorted(expected - scrapes)
     print(f"{len(Metrics.served)} scrapes served, {len(lost_scrapes)} lost", lost_scrapes[:9])
     for program in (agent, server):
         with open(f"/proc/{program.process.pid}/status") as file:
