@@ -10,12 +10,14 @@ Tests: the lines of agent, core and server that `cargo test` runs.
 Proofs: the lines of core/ in functions that Verus checks. This only counts them, so it is right only if
 ./verify.sh passes."""
 
+import glob
 import os
 import re
 import sys
 
 # what could make Verus accept something without a proof, other than external_body, which is counted
-UNKNOWN = r"\b(?:assume|admit|assume_specification|assume_new)\b\s*(?:::<[^>]*>)?\s*[(\[]|\baxiom\b|verifier\s*(?:::|\()\s*(?:external(?!_body)|assume_termination)|exec_allows_no_decreases"
+UNKNOWN = (r"\b(?:assume|admit|axiom|assume_\w+|exec_allows_no_decreases\w*)\b"
+           r"|\bverifier\s*(?:::|\()\s*external(?!_body)")
 WORDS = r"(?:pub(?:\([^)]*\))?\s+|open\s+|closed\s+|broadcast\s+|uninterp\s+|exec\s+|const\s+|async\s+|unsafe\s+|spec(?:\([^)]*\))?\s+|proof\s+)*"
 
 
@@ -76,10 +78,18 @@ def lines_of(lcov, read):
     return files
 
 
-def measure(lcov, read):
+def measure(lcov, read, sources):
     """Of the tests and of the proofs: the lines that they cover, and all."""
+    # files with nothing but proofs are not in the coverage
+    for path in sources:
+        try:
+            functions(read(path))
+        except ValueError as error:
+            raise ValueError(f"{path}: {error}") from error
     files = lines_of(lcov, read)
     core = {path: lines for path, lines in files.items() if re.search(r"(?:^|/)core/src/", path)}
+    if not set(core) <= set(sources):
+        raise ValueError("there are files of core/ that were not checked")
     size = lambda files: sum(map(len, files.values()))
     if not size(core) or size(core) == size(files):
         raise ValueError("the coverage has to be of agent, core and server")
@@ -131,7 +141,8 @@ mod tests { #[test] fn a_test() {} }
     found = [(1, "outside", False), (6, "proven", True), (10, "trusted", False), (11, "method", True), (13, "after", False)]
     assert functions(code) == found, functions(code)
     assert proven_lines(code, [1, 6, 7, 10, 11, 13]) == 3
-    for wrong in ["assume(false);", "admit();", "assume_specification[f]", "#[verifier::external]", "#[verifier(external)] fn g() { }",
+    for wrong in ["assume(false);", "admit();", "assume_specification[f]", "pub assume_specification<'a>[ String::as_str ]",
+                  "assume_specification<T>[ f::<T> ]", "#[verifier::external]", "#[verifier(external)] fn g() { }",
                   "axiom fn g() ensures false;", "#[verifier::external_body] proof fn g() { }", "#[verifier::assume_termination]"]:
         try:
             functions("verus! { fn f() { } " + wrong + " }")
@@ -142,12 +153,20 @@ mod tests { #[test] fn a_test() {} }
              "/x/core/src/c.rs": code}
     lcov = ("SF:/x/agent/src/a.rs\nDA:1,5\nDA:2,0\nDA:6,1\nend_of_record\nSF:/x/a_tests.rs\nDA:1,1\nend_of_record\n"
             "SF:/x/core/src/c.rs\nDA:1,10\nDA:6,0\nDA:11,3\nDA:15,1\nend_of_record\n")
-    assert measure(lcov, files.get) == ((3, 5), (2, 3)), measure(lcov, files.get)
+    core = ["/x/core/src/c.rs"]
+    assert measure(lcov, files.get, core) == ((3, 5), (2, 3))
+    files["/x/core/src/proofs.rs"] = "verus! { pub proof fn lemma() ensures false { assume(false); } }"
+    for sources in [core + ["/x/core/src/proofs.rs"], []]:
+        try:
+            measure(lcov, files.get, sources)
+        except ValueError:
+            continue
+        raise SystemExit(f"{sources} was accepted")
     assert "99%" in badge("x", 999, 1000) and "100%" in badge("x", 7, 7)
 
 
 def main(lcov, out):
-    tests, proofs = measure(read(lcov), read)
+    tests, proofs = measure(read(lcov), read, glob.glob(f"{os.path.dirname(os.path.abspath(__file__))}/core/**/*.rs", recursive=True))
     os.makedirs(out, exist_ok=True)
     for name, label, (covered, total) in [("tests", "test coverage", tests), ("proofs", "proof coverage of core", proofs)]:
         print(f"{label}: {covered} of {total} lines, {100 * covered / total:.1f}%")
