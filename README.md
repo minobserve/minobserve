@@ -1,5 +1,9 @@
 # minobserve
 
+[![CI](https://github.com/minobserve/minobserve/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/minobserve/minobserve/actions/workflows/ci.yml?query=branch%3Amain)
+[![test coverage](https://raw.githubusercontent.com/minobserve/minobserve/badges/tests.svg)](#what-the-badges-count)
+[![proof coverage of core](https://raw.githubusercontent.com/minobserve/minobserve/badges/proofs.svg)](#what-the-badges-count)
+
 Logs and metrics from small edge devices to one server, without gaps after full disks, crashes and
 power loss. Two static programs do it:
 
@@ -87,15 +91,28 @@ after it.
 
 ### What is assumed
 
-- [disk.rs](core/src/disk.rs), the only code of `core/` that is not proven, says what the operating
-  system does. Mainly: what `fsync` has confirmed survives. A disk or hypervisor that confirms too
-  early breaks this.
+- [disk.rs](core/src/disk.rs) is not proven. It says what the operating system does. Mainly: what
+  `fsync` has confirmed survives. A disk or hypervisor that confirms too early breaks this.
 - S3 keeps what it has confirmed, a read sees all earlier writes, and a file that must not exist yet
   can only be created once.
 - CRC-32 finds each record that was only partly written.
+- Three functions of one line in [frame.rs](core/src/frame.rs) do what they say: the checksum, and
+  copying and comparing bytes.
 - The code around `core/` is tested, not proven: reading and following files, HTTP, and the way
   from the server's log to the Lance tables.
 - Verus, the Rust compiler and the libraries are correct.
+
+### What the badges count
+
+[coverage.py](coverage.py) counts lines that end up in the programs, without those of tests, and CI
+updates the badges after each change of `main`:
+
+- **Test coverage:** the lines of the agent, `core/` and the server that `cargo test` runs. The tests
+  with whole programs, such as crashes, full disks, S3 and Kubernetes, do not count, and neither does
+  the UI.
+- **Proof coverage of core:** the lines of `core/` in functions that Verus checks. The rest is mainly
+  `disk.rs`, and code that no theorem is about, such as the replies to `--help`. Nothing outside
+  `core/` is proven, so of all lines this is about one in twenty.
 
 ### What can still be lost
 
